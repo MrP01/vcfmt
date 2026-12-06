@@ -13,7 +13,10 @@ struct Server {
 impl Drop for Server {
   fn drop(&mut self) {
     // uvx spawns python as a child, so kill the whole process group
-    let _ = Command::new("kill").arg("--").arg(format!("-{}", self.child.id())).status();
+    let _ = Command::new("kill")
+      .arg("--")
+      .arg(format!("-{}", self.child.id()))
+      .status();
     let _ = self.child.wait();
     let _ = std::fs::remove_dir_all(&self.root);
   }
@@ -23,7 +26,11 @@ fn start() -> Server {
   let root = std::env::temp_dir().join(format!("vcfmt-radicale-{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&root);
   std::fs::create_dir_all(root.join("cfg/vcfmt")).unwrap();
-  let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+  let port = std::net::TcpListener::bind("127.0.0.1:0")
+    .unwrap()
+    .local_addr()
+    .unwrap()
+    .port();
   let r = root.display();
   std::fs::write(root.join("users"), "test:secret\n").unwrap();
   std::fs::write(
@@ -55,12 +62,23 @@ fn start() -> Server {
 }
 
 fn http(s: &Server, method: &str, name: &str, body: &str) -> u16 {
-  let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).allow_non_standard_methods(true).build().into();
+  let agent: ureq::Agent = ureq::Agent::config_builder()
+    .http_status_as_error(false)
+    .allow_non_standard_methods(true)
+    .build()
+    .into();
   let req = ureq::http::Request::builder()
     .method(method)
     .uri(format!("{}{name}", s.url))
     .header("Authorization", "Basic dGVzdDpzZWNyZXQ=") // test:secret
-    .header("Content-Type", if method == "PUT" { "text/vcard" } else { "application/xml" })
+    .header(
+      "Content-Type",
+      if method == "PUT" {
+        "text/vcard"
+      } else {
+        "application/xml"
+      },
+    )
     .body(body.to_string())
     .unwrap();
   agent.run(req).unwrap().status().as_u16()
@@ -73,7 +91,11 @@ fn put(s: &Server, name: &str, props: &str) {
 
 fn server_get(s: &Server, name: &str) -> String {
   let agent = ureq::agent();
-  let mut resp = agent.get(format!("{}{name}", s.url)).header("Authorization", "Basic dGVzdDpzZWNyZXQ=").call().unwrap();
+  let mut resp = agent
+    .get(format!("{}{name}", s.url))
+    .header("Authorization", "Basic dGVzdDpzZWNyZXQ=")
+    .call()
+    .unwrap();
   resp.body_mut().read_to_string().unwrap()
 }
 
@@ -152,8 +174,18 @@ fn sync_against_radicale() {
 
   // local edit, new card and deletion are pushed
   let jane = local(&s).join("Jane-Doe.vcf");
-  std::fs::write(&jane, std::fs::read_to_string(&jane).unwrap().replace("END:VCARD", "NOTE:local edit\r\nEND:VCARD")).unwrap();
-  std::fs::write(local(&s).join("New-Person.vcf"), "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c3\r\nFN:New Person\r\nEND:VCARD\r\n").unwrap();
+  std::fs::write(
+    &jane,
+    std::fs::read_to_string(&jane)
+      .unwrap()
+      .replace("END:VCARD", "NOTE:local edit\r\nEND:VCARD"),
+  )
+  .unwrap();
+  std::fs::write(
+    local(&s).join("New-Person.vcf"),
+    "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c3\r\nFN:New Person\r\nEND:VCARD\r\n",
+  )
+  .unwrap();
   std::fs::remove_file(local(&s).join("Max-Muster.vcf")).unwrap();
   let (code, out) = vcfmt(&s, &["sync"]);
   assert_eq!(code, 0, "{out}");
@@ -164,7 +196,13 @@ fn sync_against_radicale() {
 
   // edited on both sides: conflict, exit 1, nothing overwritten; --prefer server resolves
   put(&s, "a1.vcf", "UID:a1\nFN:Jane Doe\nNOTE:server edit");
-  std::fs::write(&jane, std::fs::read_to_string(&jane).unwrap().replace("local edit", "second local edit")).unwrap();
+  std::fs::write(
+    &jane,
+    std::fs::read_to_string(&jane)
+      .unwrap()
+      .replace("local edit", "second local edit"),
+  )
+  .unwrap();
   let (code, out) = vcfmt(&s, &["sync"]);
   assert_eq!(code, 1);
   assert!(out.contains("conflict: Jane-Doe.vcf"), "{out}");
