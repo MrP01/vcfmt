@@ -148,7 +148,7 @@ fn fold(line: &str, out: &mut String) {
   loop {
     if rest.len() <= limit {
       out.push_str(rest);
-      out.push_str("\r\n");
+      out.push('\n');
       return;
     }
     let mut cut = limit;
@@ -156,7 +156,7 @@ fn fold(line: &str, out: &mut String) {
       cut -= 1;
     }
     out.push_str(&rest[..cut]);
-    out.push_str("\r\n ");
+    out.push_str("\n ");
     rest = &rest[cut..];
     limit = 74; // continuation lines start with a space
   }
@@ -166,7 +166,7 @@ fn fold(line: &str, out: &mut String) {
 pub fn format(card: &Card) -> String {
   let mut props: Vec<&Prop> = card.props.iter().collect();
   props.sort_by(|a, b| order(&a.name).cmp(&order(&b.name)));
-  let mut out = String::from("BEGIN:VCARD\r\n");
+  let mut out = String::from("BEGIN:VCARD\n");
   for p in props {
     let mut line = String::new();
     if let Some(g) = &p.group {
@@ -188,7 +188,7 @@ pub fn format(card: &Card) -> String {
     line.push_str(&p.value);
     fold(&line, &mut out);
   }
-  out.push_str("END:VCARD\r\n");
+  out.push_str("END:VCARD\n");
   out
 }
 
@@ -227,7 +227,7 @@ mod tests {
     for (name, src) in fixtures() {
       let once = format(&parse(&src).unwrap());
       assert_eq!(once, format(&parse(&once).unwrap()), "{name}");
-      assert!(once.split("\r\n").all(|l| l.len() <= 75), "{name}: line too long");
+      assert!(once.lines().all(|l| l.len() <= 75), "{name}: line too long");
     }
   }
 
@@ -253,8 +253,8 @@ mod tests {
   fn lossless_round_trip() {
     let card = parse(MESSY).unwrap();
     let out = format(&card);
-    assert!(out.starts_with("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:abc\r\nFN:Jane Doe\r\nN:Doe;Jane;;;\r\n"));
-    assert!(out.contains("TEL;TYPE=CELL;TYPE=VOICE:+43 664 1234567\r\n"));
+    assert!(out.starts_with("BEGIN:VCARD\nVERSION:3.0\nUID:abc\nFN:Jane Doe\nN:Doe;Jane;;;\n"));
+    assert!(out.contains("TEL;TYPE=CELL;TYPE=VOICE:+43 664 1234567\n"));
     assert!(out.contains("item1.EMAIL;TYPE=INTERNET:"));
     assert_eq!(parse(&out).unwrap().get("NOTE"), card.get("NOTE"));
   }

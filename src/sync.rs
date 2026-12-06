@@ -560,7 +560,9 @@ pub fn push(dav: &Dav, dir: &Path, status: &mut Status) -> anyhow::Result<usize>
           Some(e) => headers.push(("If-Match", e.as_str())),
           None => {} // server gave no etag after our last upload
         }
-        let (code, new_etag, body) = dav.request("PUT", &href, &headers, content.clone())?;
+        // Files use LF; RFC 6350 requires CRLF on the wire.
+        let wire = content.replace("\r\n", "\n").replace('\n', "\r\n");
+        let (code, new_etag, body) = dav.request("PUT", &href, &headers, wire)?;
         match code {
           200..=299 => {
             log::info!("uploaded {file}{}", if new { " (new)" } else { "" });
@@ -649,7 +651,7 @@ END:VCARD</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:pr
     assert_eq!(apply_pull(&dir, &mut st, vec![a], vec![], None, AT).unwrap(), 0);
     assert_eq!(files(&dir), ["Jane-Doe.vcf"]);
     let content = std::fs::read_to_string(dir.join("Jane-Doe.vcf")).unwrap();
-    assert!(content.contains("TEL:+43 664 1234567\r\n"));
+    assert!(content.contains("TEL:+43 664 1234567\n") && !content.contains('\r'));
     assert!(st.items["1"].dirty, "formatting must be pushed back");
 
     // a server-side rename moves the file

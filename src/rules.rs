@@ -18,6 +18,8 @@ pub enum Rule {
   Phone,
   /// The same phone number twice in one contact
   DuplicateTel,
+  /// The same email address twice in one contact
+  DuplicateEmail,
   /// Email addresses trimmed and lowercase
   Email,
   /// Every contact has a UID (fix generates one)
@@ -28,7 +30,7 @@ pub enum Rule {
   Filename,
   /// Same UID (error) or name, phone, email (note) in several contacts
   Duplicates,
-  /// Canonical property order, CRLF line endings, 75-octet folding
+  /// Canonical property order, LF line endings, 75-octet folding
   Format,
 }
 
@@ -92,16 +94,20 @@ pub fn check_card(
     }
   }
 
-  // Duplicate numbers within the card: keep the first occurrence.
+  // Duplicate numbers/addresses within the card: keep the first occurrence.
   let mut seen = vec![];
   let mut dupes = vec![];
-  for (i, p) in card.props.iter().enumerate().filter(|(_, p)| p.name == "TEL" && rules.contains(&Rule::DuplicateTel)) {
-    let key = normalize_tel(&p.value);
-    if seen.contains(&key) {
+  for (i, p) in card.props.iter().enumerate() {
+    let key = match p.name.as_str() {
+      "TEL" if rules.contains(&Rule::DuplicateTel) => normalize_tel(&p.value),
+      "EMAIL" if rules.contains(&Rule::DuplicateEmail) => normalize_email(&p.value),
+      _ => continue,
+    };
+    if seen.contains(&(&p.name, key.clone())) {
       dupes.push(i);
-      found(&mut out, format!("TEL {:?} appears twice", p.value), fix);
+      found(&mut out, format!("{} {:?} appears twice", p.name, p.value), fix);
     } else {
-      seen.push(key);
+      seen.push((&p.name, key));
     }
   }
   if fix {
@@ -111,7 +117,7 @@ pub fn check_card(
   }
 
   for p in card.props.iter_mut().filter(|p| p.name == "EMAIL" && rules.contains(&Rule::Email)) {
-    let ideal = p.value.trim().to_lowercase();
+    let ideal = normalize_email(&p.value);
     if ideal != p.value {
       found(&mut out, format!("EMAIL {:?} should be {ideal:?}", p.value), fix);
       if fix {
@@ -126,6 +132,10 @@ pub fn check_card(
 fn normalize_tel(v: &str) -> String {
   let v = v.strip_prefix("tel:").unwrap_or(v);
   v.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect()
+}
+
+fn normalize_email(v: &str) -> String {
+  v.trim().to_lowercase()
 }
 
 /// `Jürgen Müller` -> `Jürgen-Müller.vcf`; keeps Unicode, drops characters unsafe in filenames.
@@ -176,7 +186,7 @@ pub fn duplicates(cards: &[(&str, &Card)]) -> Vec<(String, String, bool)> {
     keys.extend(card.uid().map(|u| ("UID", u.to_string())));
     keys.extend(card.full_name().map(|n| ("FN", n)));
     keys.extend(card.props.iter().filter(|p| p.name == "TEL").map(|p| ("TEL", normalize_tel(&p.value))));
-    keys.extend(card.props.iter().filter(|p| p.name == "EMAIL").map(|p| ("EMAIL", p.value.trim().to_lowercase())));
+    keys.extend(card.props.iter().filter(|p| p.name == "EMAIL").map(|p| ("EMAIL", normalize_email(&p.value))));
     keys.sort();
     keys.dedup();
     for k in keys {
@@ -229,6 +239,15 @@ mod tests {
     fix(&mut c, false);
     assert_eq!(c.props.iter().filter(|p| p.name == "TEL").count(), 1);
     assert!(fix(&mut c, false).is_empty(), "fixing is idempotent");
+  }
+
+  #[test]
+  fn duplicate_email_in_card_is_removed() {
+    let mut c = card("UID:1\nFN:A\nEMAIL;TYPE=WORK:jane@x.org\nEMAIL;TYPE=HOME: Jane@X.org");
+    let f = fix(&mut c, false);
+    assert_eq!(f.len(), 1);
+    assert_eq!(c.props.iter().filter(|p| p.name == "EMAIL").count(), 1);
+    assert!(check_card(&mut c.clone(), &[Rule::DuplicateTel], true, country::Id::AT, &mut |_| false).is_empty());
   }
 
   #[test]
