@@ -69,6 +69,10 @@ pub fn check_card(
       Some(n) => ("tel:", n.to_string()),
       None => ("", p.value.clone()),
     };
+    // Short codes (112, 1455, 116123) are dialled as-is: no country code, nothing to check.
+    if number.len() <= 6 && number.chars().all(|c| c.is_ascii_digit()) {
+      continue;
+    }
     let label = p.params.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(",");
     match phonenumber::parse(None, &number) {
       Ok(n) if n.is_valid() => {
