@@ -1,4 +1,4 @@
-use crate::rules::{self, Confirm};
+use crate::rules::{self, Confirm, Rule};
 use crate::vcard::{self, Card};
 use phonenumber::country;
 use std::path::Path;
@@ -35,8 +35,9 @@ pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
   std::fs::rename(tmp, path)
 }
 
-/// Lint (and with `fix`, repair) a directory. Returns the number of violations left.
-pub fn run(dir: &Path, fix: bool, region: country::Id, confirm: &mut Confirm) -> anyhow::Result<usize> {
+/// Lint (and with `fix`, repair) a directory with the given rules. Returns the number of violations left.
+/// Fixed files are always written in canonical format, even when `Rule::Format` is not selected.
+pub fn run(dir: &Path, rules: &[Rule], fix: bool, region: country::Id, confirm: &mut Confirm) -> anyhow::Result<usize> {
   let (mut entries, errors) = load(dir)?;
   let mut remaining = 0;
   let mut report = |file: &str, msg: &str, fixed: bool| {
@@ -51,14 +52,16 @@ pub fn run(dir: &Path, fix: bool, region: country::Id, confirm: &mut Confirm) ->
     report(file, &format!("cannot parse: {err}"), false);
   }
 
-  for e in entries.iter_mut() {
-    for f in rules::check_card(&mut e.card, fix, region, confirm) {
+  let mut changed = vec![false; entries.len()];
+  for (e, changed) in entries.iter_mut().zip(changed.iter_mut()) {
+    for f in rules::check_card(&mut e.card, rules, fix, region, confirm) {
+      *changed |= f.fixed;
       report(&e.filename, &f.message, f.fixed);
     }
   }
 
   let cards: Vec<(&str, &Card)> = entries.iter().map(|e| (e.filename.as_str(), &e.card)).collect();
-  for (file, msg, is_error) in rules::duplicates(&cards) {
+  for (file, msg, is_error) in rules::duplicates(&cards).into_iter().filter(|_| rules.contains(&Rule::Duplicates)) {
     if is_error {
       report(&file, &msg, false);
     } else {
@@ -67,15 +70,16 @@ pub fn run(dir: &Path, fix: bool, region: country::Id, confirm: &mut Confirm) ->
   }
   let ideal = rules::ideal_filenames(&cards);
 
-  for (e, target) in entries.iter().zip(ideal) {
+  for ((e, target), changed) in entries.iter().zip(ideal).zip(changed) {
     let formatted = vcard::format(&e.card);
-    if formatted != e.original {
-      if fix {
-        write_atomic(&dir.join(&e.filename), &formatted)?;
-      }
+    let unformatted = rules.contains(&Rule::Format) && formatted != e.original;
+    if fix && (changed || unformatted) {
+      write_atomic(&dir.join(&e.filename), &formatted)?;
+    }
+    if unformatted {
       report(&e.filename, "not canonically formatted", fix);
     }
-    if target != e.filename {
+    if rules.contains(&Rule::Filename) && target != e.filename {
       let renamed = fix && !dir.join(&target).exists() && std::fs::rename(dir.join(&e.filename), dir.join(&target)).is_ok();
       report(&e.filename, &format!("should be named {target}"), renamed);
     }
@@ -103,9 +107,14 @@ pub mod tests {
       let f = f.unwrap();
       std::fs::copy(f.path(), dir.join(f.file_name())).unwrap();
     }
-    assert!(run(&dir, false, country::Id::AT, &mut |_| true).unwrap() > 0);
-    run(&dir, true, country::Id::AT, &mut |_| true).unwrap();
-    assert_eq!(run(&dir, false, country::Id::AT, &mut |_| panic!()).unwrap(), 0);
+    let all = Rule::all();
+    assert!(run(&dir, all, false, country::Id::AT, &mut |_| true).unwrap() > 0);
+    // fixing only emails touches only the file with a bad email
+    run(&dir, &[Rule::Email], true, country::Id::AT, &mut |_| true).unwrap();
+    assert_eq!(run(&dir, &[Rule::Email], false, country::Id::AT, &mut |_| panic!()).unwrap(), 0);
+    assert!(run(&dir, &[Rule::Phone], false, country::Id::AT, &mut |_| panic!()).unwrap() > 0);
+    run(&dir, all, true, country::Id::AT, &mut |_| true).unwrap();
+    assert_eq!(run(&dir, all, false, country::Id::AT, &mut |_| panic!()).unwrap(), 0);
     let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
     assert_eq!(names, ["Anna-Huber.vcf", "Dr-John-O,-Smith.vcf", "Jürgen-Müller.vcf"]);

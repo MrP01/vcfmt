@@ -11,6 +11,9 @@ mod vcard;
 enum Commands {
   /// Lint the vCards in the directory
   Check {
+    /// Rules to run (default: all)
+    #[arg(value_enum)]
+    rules: Vec<rules::Rule>,
     /// Apply fixes (asks before guessing country codes)
     #[arg(long)]
     fix: bool,
@@ -142,9 +145,10 @@ fn login() -> anyhow::Result<()> {
 fn run() -> anyhow::Result<bool> {
   let args = Cli::parse();
   let region = args.region.to_uppercase().parse().map_err(|_| anyhow::anyhow!("unknown region {:?}", args.region))?;
-  if let Commands::Check { fix } = args.command {
+  if let Commands::Check { rules, fix } = args.command {
     let directory = std::fs::canonicalize(args.directory.as_deref().unwrap_or("."))?;
-    return Ok(check::run(&directory, fix, region, &mut terminal_confirm())? == 0);
+    let rules = if rules.is_empty() { rules::Rule::all().to_vec() } else { rules };
+    return Ok(check::run(&directory, &rules, fix, region, &mut terminal_confirm())? == 0);
   }
   if let Commands::Login = args.command {
     login()?;

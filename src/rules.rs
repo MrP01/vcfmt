@@ -12,17 +12,49 @@ fn found(out: &mut Vec<Finding>, message: String, fixed: bool) {
   out.push(Finding { message, fixed });
 }
 
+#[derive(Clone, Copy, PartialEq, Debug, clap::ValueEnum)]
+pub enum Rule {
+  /// Phone numbers in international format (asks before guessing a country code)
+  Phone,
+  /// The same phone number twice in one contact
+  DuplicateTel,
+  /// Email addresses trimmed and lowercase
+  Email,
+  /// Every contact has a UID (fix generates one)
+  Uid,
+  /// Every contact has a full name (FN)
+  Fn,
+  /// Files named after the contact, e.g. Jane-Doe.vcf
+  Filename,
+  /// Same UID (error) or name, phone, email (note) in several contacts
+  Duplicates,
+  /// Canonical property order, CRLF line endings, 75-octet folding
+  Format,
+}
+
+impl Rule {
+  pub fn all() -> &'static [Rule] {
+    <Rule as clap::ValueEnum>::value_variants()
+  }
+}
+
 /// Asked before guessing a country code. Receives the question, returns whether to apply.
 pub type Confirm<'a> = dyn FnMut(&str) -> bool + 'a;
 
-pub fn check_card(card: &mut Card, fix: bool, region: country::Id, confirm: &mut Confirm) -> Vec<Finding> {
+pub fn check_card(
+  card: &mut Card,
+  rules: &[Rule],
+  fix: bool,
+  region: country::Id,
+  confirm: &mut Confirm,
+) -> Vec<Finding> {
   let mut out = vec![];
   let name = card.full_name().unwrap_or_else(|| "(no name)".into());
 
-  if card.full_name().is_none() {
+  if rules.contains(&Rule::Fn) && card.full_name().is_none() {
     found(&mut out, "missing FN (full name)".into(), false);
   }
-  if card.uid().is_none() {
+  if rules.contains(&Rule::Uid) && card.uid().is_none() {
     if fix {
       card.props.retain(|p| p.name != "UID");
       card.props.push(Prop::new("UID", &uuid::Uuid::new_v4().to_string()));
@@ -30,7 +62,7 @@ pub fn check_card(card: &mut Card, fix: bool, region: country::Id, confirm: &mut
     found(&mut out, "missing UID".into(), fix);
   }
 
-  for p in card.props.iter_mut().filter(|p| p.name == "TEL") {
+  for p in card.props.iter_mut().filter(|p| p.name == "TEL" && rules.contains(&Rule::Phone)) {
     let (scheme, number) = match p.value.strip_prefix("tel:") {
       Some(n) => ("tel:", n.to_string()),
       None => ("", p.value.clone()),
@@ -63,7 +95,7 @@ pub fn check_card(card: &mut Card, fix: bool, region: country::Id, confirm: &mut
   // Duplicate numbers within the card: keep the first occurrence.
   let mut seen = vec![];
   let mut dupes = vec![];
-  for (i, p) in card.props.iter().enumerate().filter(|(_, p)| p.name == "TEL") {
+  for (i, p) in card.props.iter().enumerate().filter(|(_, p)| p.name == "TEL" && rules.contains(&Rule::DuplicateTel)) {
     let key = normalize_tel(&p.value);
     if seen.contains(&key) {
       dupes.push(i);
@@ -78,7 +110,7 @@ pub fn check_card(card: &mut Card, fix: bool, region: country::Id, confirm: &mut
     }
   }
 
-  for p in card.props.iter_mut().filter(|p| p.name == "EMAIL") {
+  for p in card.props.iter_mut().filter(|p| p.name == "EMAIL" && rules.contains(&Rule::Email)) {
     let ideal = p.value.trim().to_lowercase();
     if ideal != p.value {
       found(&mut out, format!("EMAIL {:?} should be {ideal:?}", p.value), fix);
@@ -171,13 +203,14 @@ mod tests {
   }
 
   fn fix(c: &mut Card, answer: bool) -> Vec<Finding> {
-    check_card(c, true, country::Id::AT, &mut |_| answer)
+    check_card(c, Rule::all(), true, country::Id::AT, &mut |_| answer)
   }
 
   #[test]
   fn phone_numbers() {
     let mut c = card("UID:1\nFN:A\nTEL:+436641234567\nTEL:0664 7654321\nTEL:tel:+43-1-5874321\nTEL:nope");
-    let f = check_card(&mut c.clone(), false, country::Id::AT, &mut |_| panic!("must not ask without --fix"));
+    let f = check_card(&mut c.clone(), Rule::all(), false, country::Id::AT, &mut |_| panic!("must not ask without --fix"));
+    assert!(check_card(&mut c.clone(), &[Rule::Email], true, country::Id::AT, &mut |_| panic!()).is_empty());
     assert_eq!(f.len(), 4);
     assert!(f.iter().all(|f| !f.fixed));
 

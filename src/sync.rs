@@ -408,7 +408,7 @@ pub fn apply_pull(
         base
       }
     };
-    rules::check_card(&mut card, true, region, &mut |_| false);
+    rules::check_card(&mut card, rules::Rule::all(), true, region, &mut |_| false);
     let formatted = vcard::format(&card);
     let local = locals.get(&uid);
     let item = status.items.get(&uid);
