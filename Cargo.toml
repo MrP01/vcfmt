@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.100"
-clap = { version = "4.5.53", features = ["derive"] }
-log = "0.4.29"
-phonenumber = "0.3.7"
-rayon = "1.11.0"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+log = "0.4.35"
+phonenumber = "0.3.10"
+rayon = "1.12.0"
 simplelog = { version = "0.12.2", features = ["termcolor"] }
 vobject = "0.8.0"
