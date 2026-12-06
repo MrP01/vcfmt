@@ -102,13 +102,7 @@ fn ask_password() -> anyhow::Result<String> {
   let tty = std::io::stdin().is_terminal();
   print!("Password (an app password is recommended): ");
   std::io::stdout().flush()?;
-  let stty = |arg| {
-    tty
-      && std::process::Command::new("stty")
-        .arg(arg)
-        .status()
-        .is_ok_and(|s| s.success())
-  };
+  let stty = |arg| tty && std::process::Command::new("stty").arg(arg).status().is_ok_and(|s| s.success());
   stty("-echo");
   let mut line = String::new();
   let read = std::io::stdin().lock().read_line(&mut line);
@@ -127,11 +121,7 @@ fn login() -> anyhow::Result<()> {
   let dav = sync::Dav::new(&url, &username, &password)?;
   let books = dav.discover()?;
   let label = |(name, href): &(String, String)| {
-    if name.is_empty() {
-      href.clone()
-    } else {
-      format!("{name} ({href})")
-    }
+    if name.is_empty() { href.clone() } else { format!("{name} ({href})") }
   };
   let href = match books.as_slice() {
     [] => anyhow::bail!("logged in, but found no address books"),
@@ -144,21 +134,12 @@ fn login() -> anyhow::Result<()> {
         println!("  {}) {}", i + 1, label(b));
       }
       let pick: usize = ask("Address book", Some("1"))?.parse()?;
-      books
-        .get(pick.wrapping_sub(1))
-        .ok_or_else(|| anyhow::anyhow!("no address book {pick}"))?
-        .1
-        .clone()
+      books.get(pick.wrapping_sub(1)).ok_or_else(|| anyhow::anyhow!("no address book {pick}"))?.1.clone()
     }
   };
   let directory = ask("Local directory", Some(old.as_ref().map_or("~/contacts", |c| c.directory.as_str())))?;
-  let config = sync::Config {
-    url: dav.url(&href),
-    username,
-    password: Some(password),
-    password_command: None,
-    directory,
-  };
+  let config =
+    sync::Config { url: dav.url(&href), username, password: Some(password), password_command: None, directory };
   let path = config.save()?;
   println!("Saved {}. Run `vcfmt pull` to fetch your contacts.", path.display());
   Ok(())
@@ -166,18 +147,10 @@ fn login() -> anyhow::Result<()> {
 
 fn run() -> anyhow::Result<bool> {
   let args = Cli::parse();
-  let region = args
-    .region
-    .to_uppercase()
-    .parse()
-    .map_err(|_| anyhow::anyhow!("unknown region {:?}", args.region))?;
+  let region = args.region.to_uppercase().parse().map_err(|_| anyhow::anyhow!("unknown region {:?}", args.region))?;
   if let Commands::Check { rules, fix } = args.command {
     let directory = std::fs::canonicalize(args.directory.as_deref().unwrap_or("."))?;
-    let rules = if rules.is_empty() {
-      rules::Rule::all().to_vec()
-    } else {
-      rules
-    };
+    let rules = if rules.is_empty() { rules::Rule::all().to_vec() } else { rules };
     return Ok(check::run(&directory, &rules, fix, region, &mut terminal_confirm())? == 0);
   }
   if let Commands::Login = args.command {

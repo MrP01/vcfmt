@@ -20,11 +20,7 @@ pub fn load(dir: &Path) -> anyhow::Result<(Vec<Entry>, Vec<(String, String)>)> {
     }
     let original = std::fs::read_to_string(e.path())?;
     match vcard::parse(&original) {
-      Ok(card) => entries.push(Entry {
-        filename,
-        original,
-        card,
-      }),
+      Ok(card) => entries.push(Entry { filename, original, card }),
       Err(err) => errors.push((filename, err.to_string())),
     }
   }
@@ -93,10 +89,7 @@ pub fn run(dir: &Path, rules: &[Rule], fix: bool, region: country::Id, confirm: 
   }
 
   let cards: Vec<(&str, &Card)> = entries.iter().map(|e| (e.filename.as_str(), &e.card)).collect();
-  for (file, msg, is_error) in rules::duplicates(&cards)
-    .into_iter()
-    .filter(|_| rules.contains(&Rule::Duplicates))
-  {
+  for (file, msg, is_error) in rules::duplicates(&cards).into_iter().filter(|_| rules.contains(&Rule::Duplicates)) {
     if is_error {
       report(&file, &msg, false);
     } else {
@@ -151,10 +144,8 @@ pub mod tests {
     assert!(run(&dir, &[Rule::Phone], false, country::Id::AT, &mut |_| panic!()).unwrap() > 0);
     run(&dir, all, true, country::Id::AT, &mut |_| true).unwrap();
     assert_eq!(run(&dir, all, false, country::Id::AT, &mut |_| panic!()).unwrap(), 0);
-    let mut names: Vec<_> = std::fs::read_dir(&dir)
-      .unwrap()
-      .map(|e| e.unwrap().file_name().into_string().unwrap())
-      .collect();
+    let mut names: Vec<_> =
+      std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
     assert_eq!(names, ["Anna-Huber.vcf", "Dr-John-O,-Smith.vcf", "Jürgen-Müller.vcf"]);
     std::fs::remove_dir_all(dir).unwrap();

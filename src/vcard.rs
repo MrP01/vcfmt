@@ -18,12 +18,7 @@ pub struct Card {
 
 impl Prop {
   pub fn new(name: &str, value: &str) -> Self {
-    Prop {
-      group: None,
-      name: name.into(),
-      params: vec![],
-      value: value.into(),
-    }
+    Prop { group: None, name: name.into(), params: vec![], value: value.into() }
   }
 }
 
@@ -105,12 +100,7 @@ fn parse_line(line: &str) -> anyhow::Result<Prop> {
       None => (String::new(), p.to_string()),
     })
     .collect();
-  Ok(Prop {
-    group,
-    name: name.to_uppercase(),
-    params,
-    value: value.to_string(),
-  })
+  Ok(Prop { group, name: name.to_uppercase(), params, value: value.to_string() })
 }
 
 pub fn parse(input: &str) -> anyhow::Result<Card> {
@@ -128,10 +118,7 @@ pub fn parse(input: &str) -> anyhow::Result<Card> {
       _ => lines.push(raw.to_string()),
     }
   }
-  let mut props = lines
-    .iter()
-    .map(|l| parse_line(l))
-    .collect::<anyhow::Result<Vec<_>>>()?;
+  let mut props = lines.iter().map(|l| parse_line(l)).collect::<anyhow::Result<Vec<_>>>()?;
   let is = |p: Option<&Prop>, name: &str| p.is_some_and(|p| p.name == name && p.value.eq_ignore_ascii_case("VCARD"));
   if !is(props.first(), "BEGIN") || !is(props.last(), "END") {
     bail!("not a single BEGIN:VCARD ... END:VCARD block");
@@ -208,23 +195,14 @@ pub fn format(card: &Card) -> String {
 /// Property names whose set of values differs between two cards (for change reports).
 pub fn changed_fields(old: &Card, new: &Card) -> Vec<String> {
   fn collect<'a>(c: &'a Card, name: &str) -> Vec<(&'a Vec<(String, String)>, &'a String)> {
-    let mut v: Vec<_> = c
-      .props
-      .iter()
-      .filter(|p| p.name == name)
-      .map(|p| (&p.params, &p.value))
-      .collect();
+    let mut v: Vec<_> = c.props.iter().filter(|p| p.name == name).map(|p| (&p.params, &p.value)).collect();
     v.sort();
     v
   }
   let mut names: Vec<&str> = old.props.iter().chain(&new.props).map(|p| p.name.as_str()).collect();
   names.sort();
   names.dedup();
-  names
-    .into_iter()
-    .filter(|n| collect(old, n) != collect(new, n))
-    .map(String::from)
-    .collect()
+  names.into_iter().filter(|n| collect(old, n) != collect(new, n)).map(String::from).collect()
 }
 
 #[cfg(test)]
@@ -264,9 +242,7 @@ mod tests {
       let mut shuffled = Card::default();
       for n in names {
         if !shuffled.props.iter().any(|p| p.name == n) {
-          shuffled
-            .props
-            .extend(card.props.iter().filter(|p| p.name == n).cloned());
+          shuffled.props.extend(card.props.iter().filter(|p| p.name == n).cloned());
         }
       }
       assert_eq!(format(&card), format(&shuffled), "{name}");

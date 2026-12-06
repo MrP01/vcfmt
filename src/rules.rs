@@ -64,11 +64,7 @@ pub fn check_card(
     found(&mut out, "missing UID".into(), fix);
   }
 
-  for p in card
-    .props
-    .iter_mut()
-    .filter(|p| p.name == "TEL" && rules.contains(&Rule::Phone))
-  {
+  for p in card.props.iter_mut().filter(|p| p.name == "TEL" && rules.contains(&Rule::Phone)) {
     let (scheme, number) = match p.value.strip_prefix("tel:") {
       Some(n) => ("tel:", n.to_string()),
       None => ("", p.value.clone()),
@@ -120,11 +116,7 @@ pub fn check_card(
     }
   }
 
-  for p in card
-    .props
-    .iter_mut()
-    .filter(|p| p.name == "EMAIL" && rules.contains(&Rule::Email))
-  {
+  for p in card.props.iter_mut().filter(|p| p.name == "EMAIL" && rules.contains(&Rule::Email)) {
     let ideal = normalize_email(&p.value);
     if ideal != p.value {
       found(&mut out, format!("EMAIL {:?} should be {ideal:?}", p.value), fix);
@@ -151,13 +143,7 @@ pub fn sanitize_filename(full_name: &str) -> String {
   let cleaned: String = full_name
     .chars()
     .filter(|c| *c != '.' && !c.is_control())
-    .map(|c| {
-      if "/\\:*?\"<>|".contains(c) || c.is_whitespace() {
-        ' '
-      } else {
-        c
-      }
-    })
+    .map(|c| if "/\\:*?\"<>|".contains(c) || c.is_whitespace() { ' ' } else { c })
     .collect();
   cleaned.split_whitespace().collect::<Vec<_>>().join("-")
 }
@@ -185,12 +171,8 @@ pub fn ideal_filenames(cards: &[(&str, &Card)]) -> Vec<String> {
       .find(|&i| cards[i].0 == plain)
       .unwrap_or_else(|| *idx.iter().min_by_key(|&&i| uid(i)).unwrap());
     for i in idx.into_iter().filter(|&i| i != keeper) {
-      let short: String = uid(i)
-        .trim_start_matches("urn:uuid:")
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .take(8)
-        .collect();
+      let short: String =
+        uid(i).trim_start_matches("urn:uuid:").chars().filter(|c| c.is_alphanumeric()).take(8).collect();
       out[i] = format!("{b}-{short}.vcf");
     }
   }
@@ -204,20 +186,8 @@ pub fn duplicates(cards: &[(&str, &Card)]) -> Vec<(String, String, bool)> {
     let mut keys = vec![];
     keys.extend(card.uid().map(|u| ("UID", u.to_string())));
     keys.extend(card.full_name().map(|n| ("FN", n)));
-    keys.extend(
-      card
-        .props
-        .iter()
-        .filter(|p| p.name == "TEL")
-        .map(|p| ("TEL", normalize_tel(&p.value))),
-    );
-    keys.extend(
-      card
-        .props
-        .iter()
-        .filter(|p| p.name == "EMAIL")
-        .map(|p| ("EMAIL", normalize_email(&p.value))),
-    );
+    keys.extend(card.props.iter().filter(|p| p.name == "TEL").map(|p| ("TEL", normalize_tel(&p.value))));
+    keys.extend(card.props.iter().filter(|p| p.name == "EMAIL").map(|p| ("EMAIL", normalize_email(&p.value))));
     keys.sort();
     keys.dedup();
     for k in keys {
@@ -267,20 +237,8 @@ pub fn merge_candidates(cards: &[(&str, &Card)]) -> Vec<(usize, usize, &'static 
 }
 
 /// One value per contact: on merge the keeper's wins and the other's is reported as dropped.
-const SINGLE: &[&str] = &[
-  "FN",
-  "N",
-  "BDAY",
-  "ANNIVERSARY",
-  "GENDER",
-  "KIND",
-  "ORG",
-  "TITLE",
-  "ROLE",
-  "PHOTO",
-  "LOGO",
-  "SOUND",
-];
+const SINGLE: &[&str] =
+  &["FN", "N", "BDAY", "ANNIVERSARY", "GENDER", "KIND", "ORG", "TITLE", "ROLE", "PHOTO", "LOGO", "SOUND"];
 /// Bookkeeping, the keeper's is kept silently.
 const META: &[&str] = &["VERSION", "UID", "REV", "PRODID"];
 
@@ -292,12 +250,7 @@ pub fn merge(keeper: &mut Card, other: Card) -> Vec<String> {
   let mut groups: BTreeMap<String, String> = BTreeMap::new();
   let mut n = 1;
   for mut p in other.props {
-    if p.group.is_none()
-      && keeper
-        .props
-        .iter()
-        .any(|k| k.group.is_none() && k.name == p.name && k.value == p.value)
-    {
+    if p.group.is_none() && keeper.props.iter().any(|k| k.group.is_none() && k.name == p.name && k.value == p.value) {
       continue;
     }
     // Groups (item1.EMAIL + item1.X-ABLabel) are per card: rename to one the keeper does not use.
@@ -305,11 +258,7 @@ pub fn merge(keeper: &mut Card, other: Card) -> Vec<String> {
       *g = groups
         .entry(g.clone())
         .or_insert_with(|| {
-          while keeper
-            .props
-            .iter()
-            .any(|k| k.group.as_deref() == Some(&format!("item{n}")))
-          {
+          while keeper.props.iter().any(|k| k.group.as_deref() == Some(&format!("item{n}"))) {
             n += 1;
           }
           n += 1;
@@ -354,12 +303,7 @@ mod tests {
 
     let f = fix(&mut c, true);
     assert_eq!(f.iter().filter(|f| !f.fixed).count(), 1, "only the invalid number remains");
-    let tels: Vec<_> = c
-      .props
-      .iter()
-      .filter(|p| p.name == "TEL")
-      .map(|p| p.value.as_str())
-      .collect();
+    let tels: Vec<_> = c.props.iter().filter(|p| p.name == "TEL").map(|p| p.value.as_str()).collect();
     assert_eq!(tels, ["+43 664 1234567", "+43 664 7654321", "tel:+43 1 5874321", "nope"]);
   }
 
@@ -414,10 +358,7 @@ mod tests {
     assert_eq!(merge(&mut keeper, other), [r#"ORG "X""#]);
     check_card(&mut keeper, &[Rule::DuplicateTel], true, country::Id::AT, &mut |_| false);
     let got = |c: &Card| {
-      c.props
-        .iter()
-        .map(|p| format!("{}.{}:{}", p.group.as_deref().unwrap_or(""), p.name, p.value))
-        .collect::<Vec<_>>()
+      c.props.iter().map(|p| format!("{}.{}:{}", p.group.as_deref().unwrap_or(""), p.name, p.value)).collect::<Vec<_>>()
     };
     assert_eq!(
       got(&keeper),
@@ -444,24 +385,10 @@ mod tests {
     let c = card("UID:c\nFN:Jane Doe\nTEL:1");
     let d = card("UID:a\nFN:Other"); // same UID as b
     let e = card("UID:e\nFN:Unrelated\nTEL:1"); // shared TEL is no reason
-    let cards = [
-      ("x.vcf", &a),
-      ("Jane-Doe.vcf", &b),
-      ("y.vcf", &c),
-      ("Other.vcf", &d),
-      ("Unrelated.vcf", &e),
-    ];
+    let cards = [("x.vcf", &a), ("Jane-Doe.vcf", &b), ("y.vcf", &c), ("Other.vcf", &d), ("Unrelated.vcf", &e)];
     let mut pairs = merge_candidates(&cards);
     pairs.sort();
-    assert_eq!(
-      pairs,
-      [
-        (0, 2, "same name"),
-        (1, 0, "same name"),
-        (1, 2, "same name"),
-        (1, 3, "same UID")
-      ]
-    );
+    assert_eq!(pairs, [(0, 2, "same name"), (1, 0, "same name"), (1, 2, "same name"), (1, 3, "same UID")]);
   }
 
   #[test]
