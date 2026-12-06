@@ -3,6 +3,7 @@ use std::io::{BufRead, IsTerminal, Write};
 
 mod check;
 mod rules;
+mod sync;
 mod utils;
 mod vcard;
 
@@ -13,17 +14,32 @@ enum Commands {
     /// Apply fixes (asks before guessing country codes)
     #[arg(long)]
     fix: bool,
-    /// Region assumed for numbers without country code (ISO 3166 code)
-    #[arg(long, default_value = "AT")]
-    region: String,
+  },
+  /// Fetch server changes into the directory (formatted, named after the contact)
+  Pull {
+    /// Resolve conflicts (changed on both sides) in favour of one side instead of skipping them
+    #[arg(long)]
+    prefer: Option<sync::Prefer>,
+  },
+  /// Upload local changes (edits, new cards, deletions) to the server
+  Push,
+  /// Pull, then push
+  Sync {
+    #[arg(long)]
+    prefer: Option<sync::Prefer>,
   },
 }
 
 #[derive(Parser)]
 #[command(arg_required_else_help = true)]
 struct Cli {
-  #[arg(short, long, default_value = ".")]
-  directory: String,
+  /// vCard directory [default: `directory` from ~/.config/vcfmt/config.toml for pull/push/sync, else .]
+  #[arg(short, long)]
+  directory: Option<String>,
+
+  /// Region assumed for numbers without country code (ISO 3166 code)
+  #[arg(long, global = true, default_value = "AT")]
+  region: String,
 
   #[command(subcommand)]
   command: Commands,
@@ -61,13 +77,28 @@ fn terminal_confirm() -> impl FnMut(&str) -> bool {
 
 fn run() -> anyhow::Result<bool> {
   let args = Cli::parse();
-  let directory = std::fs::canonicalize(&args.directory)?;
-  match args.command {
-    Commands::Check { fix, region } => {
-      let region = region.to_uppercase().parse().map_err(|_| anyhow::anyhow!("unknown region {region:?}"))?;
-      Ok(check::run(&directory, fix, region, &mut terminal_confirm())? == 0)
-    }
+  let region = args.region.to_uppercase().parse().map_err(|_| anyhow::anyhow!("unknown region {:?}", args.region))?;
+  if let Commands::Check { fix } = args.command {
+    let directory = std::fs::canonicalize(args.directory.as_deref().unwrap_or("."))?;
+    return Ok(check::run(&directory, fix, region, &mut terminal_confirm())? == 0);
   }
+  let config = sync::Config::load()?;
+  let directory = match args.directory {
+    Some(d) => d.into(),
+    None => config.directory()?,
+  };
+  std::fs::create_dir_all(&directory)?;
+  let dav = sync::Dav::new(&config)?;
+  let mut status = sync::Status::load(&directory)?;
+  let problems = match args.command {
+    Commands::Pull { prefer } => sync::pull(&dav, &directory, &mut status, prefer, region)?,
+    Commands::Push => sync::push(&dav, &directory, &mut status)?,
+    Commands::Sync { prefer } => {
+      sync::pull(&dav, &directory, &mut status, prefer, region)? + sync::push(&dav, &directory, &mut status)?
+    }
+    Commands::Check { .. } => unreachable!(),
+  };
+  Ok(problems == 0)
 }
 
 fn main() {
