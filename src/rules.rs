@@ -28,7 +28,7 @@ pub enum Rule {
   Fn,
   /// Files named after the contact, e.g. Jane-Doe.vcf
   Filename,
-  /// Same UID (error) or name, phone, email (note) in several contacts
+  /// Same UID (error) or name, phone, email (note) in several contacts; fix merges same-name/UID contacts (asks)
   Duplicates,
   /// Canonical property order, LF line endings, 75-octet folding
   Format,
@@ -203,6 +203,77 @@ pub fn duplicates(cards: &[(&str, &Card)]) -> Vec<(String, String, bool)> {
   out
 }
 
+/// Pairs (keeper, other, reason) of cards with the same UID or FN, likely one contact twice.
+/// Shared TEL/EMAIL alone is no reason: families and offices share those.
+/// The keeper is the card already named after the contact, else the smallest UID, so all pairs of a group agree.
+pub fn merge_candidates(cards: &[(&str, &Card)]) -> Vec<(usize, usize, &'static str)> {
+  let mut groups: BTreeMap<(&str, String), Vec<usize>> = BTreeMap::new();
+  for (i, (_, card)) in cards.iter().enumerate() {
+    if let Some(uid) = card.uid() {
+      groups.entry(("same UID", uid.to_string())).or_default().push(i);
+    }
+    if let Some(name) = card.full_name() {
+      groups.entry(("same name", name)).or_default().push(i);
+    }
+  }
+  let rank = |i: usize| {
+    let (file, card) = cards[i];
+    let plain = format!("{}.vcf", sanitize_filename(&card.full_name().unwrap_or_default()));
+    (file != plain, card.uid().unwrap_or(file).to_string())
+  };
+  let mut out: Vec<(usize, usize, &'static str)> = vec![];
+  for ((why, _), idx) in groups {
+    for (n, &a) in idx.iter().enumerate() {
+      for &b in &idx[n + 1..] {
+        let (k, o) = if rank(a) <= rank(b) { (a, b) } else { (b, a) };
+        if !out.iter().any(|&(k2, o2, _)| (k2, o2) == (k, o)) {
+          out.push((k, o, why));
+        }
+      }
+    }
+  }
+  out
+}
+
+/// One value per contact: on merge the keeper's wins and the other's is reported as dropped.
+const SINGLE: &[&str] = &["FN", "N", "BDAY", "ANNIVERSARY", "GENDER", "KIND", "ORG", "TITLE", "ROLE", "PHOTO", "LOGO", "SOUND"];
+/// Bookkeeping, the keeper's is kept silently.
+const META: &[&str] = &["VERSION", "UID", "REV", "PRODID"];
+
+/// Merge `other` into `keeper`: repeatable properties are added, single ones fill gaps, NOTEs are joined.
+/// Returns the values of `other` that were dropped because the keeper has a different one.
+/// Run the duplicate-tel/email fixes afterwards to drop numbers and addresses both cards had.
+pub fn merge(keeper: &mut Card, other: Card) -> Vec<String> {
+  let mut dropped = vec![];
+  let mut groups: BTreeMap<String, String> = BTreeMap::new();
+  let mut n = 1;
+  for mut p in other.props {
+    if p.group.is_none() && keeper.props.iter().any(|k| k.group.is_none() && k.name == p.name && k.value == p.value) {
+      continue;
+    }
+    // Groups (item1.EMAIL + item1.X-ABLabel) are per card: rename to one the keeper does not use.
+    if let Some(g) = &mut p.group {
+      *g = groups
+        .entry(g.clone())
+        .or_insert_with(|| {
+          while keeper.props.iter().any(|k| k.group.as_deref() == Some(&format!("item{n}"))) {
+            n += 1;
+          }
+          n += 1;
+          format!("item{}", n - 1)
+        })
+        .clone();
+    }
+    match keeper.props.iter_mut().find(|k| k.name == p.name) {
+      Some(_) if META.contains(&p.name.as_str()) => {}
+      Some(k) if p.name == "NOTE" => k.value = format!("{}\\n\\n{}", k.value, p.value),
+      Some(_) if SINGLE.contains(&p.name.as_str()) => dropped.push(format!("{} {:?}", p.name, p.value)),
+      _ => keeper.props.push(p),
+    }
+  }
+  dropped
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -272,6 +343,36 @@ mod tests {
     // existing owner keeps it, regardless of order
     let names = ideal_filenames(&[("y.vcf", &b), ("Anna-Huber.vcf", &a)]);
     assert_eq!(names, ["Anna-Huber-aaaaaaaa.vcf", "Anna-Huber.vcf"]);
+  }
+
+  #[test]
+  fn merge_cards() {
+    let mut keeper = card("UID:1\nFN:Jane Doe\nTEL:+43 664 1234567\nitem1.EMAIL:j@a.org\nitem1.X-ABLabel:Work\nNOTE:a");
+    let other = card("UID:2\nFN:Jane Doe\nBDAY:1990-01-02\nTEL:+436641234567\nitem1.EMAIL:j@b.org\nitem1.X-ABLabel:Home\nNOTE:b\nORG:X");
+    keeper.props.push(Prop::new("ORG", "Y"));
+    assert_eq!(merge(&mut keeper, other), [r#"ORG "X""#]);
+    check_card(&mut keeper, &[Rule::DuplicateTel], true, country::Id::AT, &mut |_| false);
+    let got = |c: &Card| c.props.iter().map(|p| format!("{}.{}:{}", p.group.as_deref().unwrap_or(""), p.name, p.value)).collect::<Vec<_>>();
+    assert_eq!(
+      got(&keeper),
+      [
+        ".VERSION:3.0", ".UID:1", ".FN:Jane Doe", ".TEL:+43 664 1234567", "item1.EMAIL:j@a.org", "item1.X-ABLABEL:Work",
+        ".NOTE:a\\n\\nb", ".ORG:Y", ".BDAY:1990-01-02", "item2.EMAIL:j@b.org", "item2.X-ABLABEL:Home",
+      ]
+    );
+  }
+
+  #[test]
+  fn merge_candidates_agree_on_keeper() {
+    let a = card("UID:b\nFN:Jane Doe");
+    let b = card("UID:a\nFN:Jane Doe");
+    let c = card("UID:c\nFN:Jane Doe\nTEL:1");
+    let d = card("UID:a\nFN:Other"); // same UID as b
+    let e = card("UID:e\nFN:Unrelated\nTEL:1"); // shared TEL is no reason
+    let cards = [("x.vcf", &a), ("Jane-Doe.vcf", &b), ("y.vcf", &c), ("Other.vcf", &d), ("Unrelated.vcf", &e)];
+    let mut pairs = merge_candidates(&cards);
+    pairs.sort();
+    assert_eq!(pairs, [(0, 2, "same name"), (1, 0, "same name"), (1, 2, "same name"), (1, 3, "same UID")]);
   }
 
   #[test]

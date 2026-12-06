@@ -60,6 +60,32 @@ pub fn run(dir: &Path, rules: &[Rule], fix: bool, region: country::Id, confirm: 
     }
   }
 
+  if fix && rules.contains(&Rule::Duplicates) {
+    let cards: Vec<(&str, &Card)> = entries.iter().map(|e| (e.filename.as_str(), &e.card)).collect();
+    let mut gone = vec![false; entries.len()];
+    for (k, o, why) in rules::merge_candidates(&cards) {
+      let (keeper, other) = (&entries[k].filename, &entries[o].filename);
+      if gone[k] || gone[o] || !confirm(&format!("{other} and {keeper} ({why}): merge {other} into {keeper}?")) {
+        continue;
+      }
+      let other_card = entries[o].card.clone();
+      let (keeper, other) = (keeper.clone(), other.clone());
+      for msg in rules::merge(&mut entries[k].card, other_card) {
+        log::warn!("{keeper}: kept own value, dropped {msg} from {other}");
+      }
+      rules::check_card(&mut entries[k].card, &[Rule::DuplicateTel, Rule::DuplicateEmail], true, region, &mut |_| false);
+      // Keeper first: a crash in between must not lose the other card's data.
+      write_atomic(&dir.join(&keeper), &vcard::format(&entries[k].card))?;
+      std::fs::remove_file(dir.join(&other))?;
+      report(&other, &format!("merged into {keeper}"), true);
+      (gone[o], changed[k]) = (true, true);
+    }
+    let mut keep = gone.iter().map(|g| !g);
+    entries.retain(|_| keep.next().unwrap());
+    let mut keep = gone.iter().map(|g| !g);
+    changed.retain(|_| keep.next().unwrap());
+  }
+
   let cards: Vec<(&str, &Card)> = entries.iter().map(|e| (e.filename.as_str(), &e.card)).collect();
   for (file, msg, is_error) in rules::duplicates(&cards).into_iter().filter(|_| rules.contains(&Rule::Duplicates)) {
     if is_error {
@@ -118,6 +144,23 @@ pub mod tests {
     let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
     assert_eq!(names, ["Anna-Huber.vcf", "Dr-John-O,-Smith.vcf", "Jürgen-Müller.vcf"]);
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn fix_merges_after_asking() {
+    let dir = temp_dir("merge");
+    std::fs::write(dir.join("Jane-Doe.vcf"), "BEGIN:VCARD\nVERSION:3.0\nUID:1\nFN:Jane Doe\nTEL:+43 664 1234567\nEND:VCARD\n").unwrap();
+    std::fs::write(dir.join("jd.vcf"), "BEGIN:VCARD\nVERSION:3.0\nUID:2\nFN:Jane Doe\nTEL:+43 664 1234567\nEMAIL:j@x.org\nEND:VCARD\n").unwrap();
+    let rules = [Rule::Duplicates];
+    run(&dir, &rules, true, country::Id::AT, &mut |_| false).unwrap();
+    assert!(dir.join("jd.vcf").exists(), "declined: nothing merged");
+    run(&dir, &rules, true, country::Id::AT, &mut |_| true).unwrap();
+    assert!(!dir.join("jd.vcf").exists());
+    let merged = vcard::parse(&std::fs::read_to_string(dir.join("Jane-Doe.vcf")).unwrap()).unwrap();
+    assert_eq!((merged.uid(), merged.get("EMAIL")), (Some("1"), Some("j@x.org")));
+    assert_eq!(merged.props.iter().filter(|p| p.name == "TEL").count(), 1);
+    assert_eq!(run(&dir, &rules, false, country::Id::AT, &mut |_| panic!()).unwrap(), 0);
     std::fs::remove_dir_all(dir).unwrap();
   }
 }
