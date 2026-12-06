@@ -11,22 +11,54 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Config {
   /// Address book collection URL, e.g. https://cloud.example.com/remote.php/dav/addressbooks/users/me/contacts/
   pub url: String,
   pub username: String,
-  /// Shell command printing the password, e.g. `pass show carddav`
-  pub password_command: String,
+  /// Stored by `vcfmt login` (the file is chmod 600)
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub password: Option<String>,
+  /// Alternative to `password`: shell command printing it, e.g. `pass show carddav`
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub password_command: Option<String>,
   pub directory: String,
 }
 
 impl Config {
-  pub fn load() -> anyhow::Result<Config> {
+  pub fn path() -> anyhow::Result<PathBuf> {
     let base = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|_| home().map(|h| h.join(".config")))?;
-    let path = base.join("vcfmt/config.toml");
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(base.join("vcfmt/config.toml"))
+  }
+
+  pub fn load() -> anyhow::Result<Config> {
+    let path = Self::path()?;
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {} (run `vcfmt login`)", path.display()))?;
     Ok(toml::from_str(&text)?)
+  }
+
+  /// Write the config readable only by the user, since it may contain the password.
+  pub fn save(&self) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = Self::path()?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?; // also for a pre-existing file
+    f.write_all(toml::to_string(self)?.as_bytes())?;
+    Ok(path)
+  }
+
+  pub fn password(&self) -> anyhow::Result<String> {
+    if let Some(p) = &self.password {
+      return Ok(p.clone());
+    }
+    let cmd = self.password_command.as_ref().ok_or_else(|| anyhow!("config has neither password nor password_command"))?;
+    let out = std::process::Command::new("sh").arg("-c").arg(cmd).output()?;
+    if !out.status.success() {
+      bail!("password_command failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(String::from_utf8(out.stdout)?.trim_end_matches(['\r', '\n']).to_string())
   }
 
   pub fn directory(&self) -> anyhow::Result<PathBuf> {
@@ -97,6 +129,11 @@ pub struct DavItem {
   pub data: Option<String>,
   /// 404 in a sync-collection response: deleted on the server.
   pub gone: bool,
+  // discovery
+  pub principal: Option<String>,
+  pub home: Option<String>,
+  pub is_addressbook: bool,
+  pub name: Option<String>,
 }
 
 /// Parse a WebDAV multistatus body into its responses and (for sync-collection) the new sync-token.
@@ -113,6 +150,9 @@ pub fn parse_multistatus(xml: &str) -> anyhow::Result<(Vec<DavItem>, Option<Stri
         stack.push(e.local_name().as_ref().to_string());
         text.clear();
       }
+      Event::Empty(e) if e.local_name().as_ref() == "addressbook" && stack.last().is_some_and(|p| p == "resourcetype") => {
+        cur.is_addressbook = true
+      }
       Event::Text(t) => text.push_str(&t),
       Event::GeneralRef(r) => text.push_str(&format!("&{};", &*r)),
       Event::CData(c) => text.push_str(&quick_xml::escape::partial_escape(&*c)),
@@ -127,6 +167,10 @@ pub fn parse_multistatus(xml: &str) -> anyhow::Result<(Vec<DavItem>, Option<Stri
           ("propstat", "status") => prop_ok = value.contains(" 200"),
           ("prop", "getetag") => prop_etag = Some(value.trim().to_string()),
           ("prop", "address-data") => prop_data = Some(value),
+          ("prop", "displayname") if !value.trim().is_empty() => cur.name = Some(value.trim().to_string()),
+          ("current-user-principal", "href") => cur.principal = Some(value.trim().to_string()),
+          ("addressbook-home-set", "href") => cur.home = Some(value.trim().to_string()),
+          ("resourcetype", "addressbook") => cur.is_addressbook = true,
           ("response", "propstat") => {
             if prop_ok {
               cur.etag = prop_etag.take().or(cur.etag.take());
@@ -159,17 +203,18 @@ pub struct Dav {
 }
 
 impl Dav {
-  pub fn new(config: &Config) -> anyhow::Result<Dav> {
-    let out = std::process::Command::new("sh").arg("-c").arg(&config.password_command).output()?;
-    if !out.status.success() {
-      bail!("password_command failed: {}", String::from_utf8_lossy(&out.stderr));
-    }
-    let password = String::from_utf8(out.stdout)?.trim_end_matches(['\r', '\n']).to_string();
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("{}:{password}", config.username));
-    let url = if config.url.ends_with('/') { config.url.clone() } else { format!("{}/", config.url) };
+  pub fn from_config(config: &Config) -> anyhow::Result<Dav> {
+    Dav::new(&config.url, &config.username, &config.password()?)
+  }
+
+  pub fn new(url: &str, username: &str, password: &str) -> anyhow::Result<Dav> {
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    let url = if url.ends_with('/') { url.to_string() } else { format!("{url}/") };
     let after_scheme = url.find("://").ok_or_else(|| anyhow!("url needs a scheme: {url}"))? + 3;
     let path_start = url[after_scheme..].find('/').map(|i| i + after_scheme).unwrap_or(url.len());
-    let agent = ureq::Agent::config_builder().http_status_as_error(false).allow_non_standard_methods(true).build();
+    // ureq would turn a redirected PROPFIND into GET, so redirects are followed in `request`.
+    let agent =
+      ureq::Agent::config_builder().http_status_as_error(false).allow_non_standard_methods(true).max_redirects(0).build();
     Ok(Dav {
       agent: agent.into(),
       auth: format!("Basic {auth}"),
@@ -180,12 +225,26 @@ impl Dav {
 
   /// Returns (status, ETag header, body).
   fn request(&self, method: &str, href: &str, headers: &[(&str, &str)], body: String) -> anyhow::Result<(u16, Option<String>, String)> {
-    let url = if href.starts_with("http") { href.to_string() } else { format!("{}{href}", self.origin) };
-    let mut req = ureq::http::Request::builder().method(method).uri(&url).header("Authorization", &self.auth);
-    for (k, v) in headers {
-      req = req.header(*k, *v);
+    let mut url = if href.starts_with("http") { href.to_string() } else { format!("{}{href}", self.origin) };
+    let mut redirects = 0;
+    let mut resp = loop {
+      let mut req = ureq::http::Request::builder().method(method).uri(&url).header("Authorization", &self.auth);
+      for (k, v) in headers {
+        req = req.header(*k, *v);
+      }
+      let resp = self.agent.run(req.body(body.clone())?).with_context(|| format!("{method} {url}"))?;
+      let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
+      match (resp.status().as_u16(), location) {
+        (301 | 302 | 307 | 308, Some(loc)) if redirects < 5 => {
+          url = if loc.starts_with("http") { loc.to_string() } else { format!("{}{loc}", self.origin) };
+          redirects += 1;
+        }
+        _ => break resp,
+      }
+    };
+    if resp.status() == 401 {
+      bail!("{method} {url}: login failed (401 Unauthorized)");
     }
-    let mut resp = self.agent.run(req.body(body)?).with_context(|| format!("{method} {url}"))?;
     let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(String::from);
     let text = resp.body_mut().with_config().limit(u64::MAX).read_to_string()?;
     Ok((resp.status().as_u16(), etag, text))
@@ -201,6 +260,42 @@ impl Dav {
     let (items, token) = parse_multistatus(&text)?;
     let items = items.into_iter().filter(|i| !i.href.ends_with('/')).collect(); // drop the collection itself
     Ok(Some((items, token)))
+  }
+
+  /// PROPFIND returning all responses (including collections), empty on non-207.
+  fn propfind(&self, href: &str, depth: &str, props: &str) -> anyhow::Result<Vec<DavItem>> {
+    let body = format!(
+      r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop>{props}</d:prop></d:propfind>"#
+    );
+    let headers = [("Depth", depth), ("Content-Type", "application/xml; charset=utf-8")];
+    let (status, _, text) = self.request("PROPFIND", href, &headers, body)?;
+    if status != 207 {
+      log::debug!("PROPFIND {href} returned {status}");
+      return Ok(vec![]);
+    }
+    Ok(parse_multistatus(&text)?.0)
+  }
+
+  /// CardDAV discovery (RFC 6764) from whatever URL the user typed: the address book itself,
+  /// or the server root, via current-user-principal -> addressbook-home-set. Returns (name, href).
+  pub fn discover(&self) -> anyhow::Result<Vec<(String, String)>> {
+    let props = "<d:current-user-principal/><d:resourcetype/><d:displayname/>";
+    for start in [self.path.as_str(), "/.well-known/carddav", "/remote.php/dav/"] {
+      let Some(item) = self.propfind(start, "0", props)?.into_iter().next() else { continue };
+      if item.is_addressbook {
+        return Ok(vec![(item.name.unwrap_or_default(), item.href)]);
+      }
+      let Some(principal) = item.principal else { continue };
+      let home = self.propfind(&principal, "0", "<c:addressbook-home-set/>")?.into_iter().find_map(|i| i.home);
+      let Some(home) = home else { continue };
+      let books = self.propfind(&home, "1", "<d:resourcetype/><d:displayname/>")?;
+      return Ok(books.into_iter().filter(|b| b.is_addressbook).map(|b| (b.name.unwrap_or_default(), b.href)).collect());
+    }
+    bail!("no CardDAV service found at {}{}", self.origin, self.path)
+  }
+
+  pub fn url(&self, href: &str) -> String {
+    format!("{}{href}", self.origin)
   }
 
   fn sync_collection(&self, token: &str) -> anyhow::Result<Option<(Vec<DavItem>, Option<String>)>> {
@@ -517,7 +612,7 @@ mod tests {
 
   fn remote(href: &str, etag: &str, body: &str) -> DavItem {
     let data = format!("BEGIN:VCARD\r\nVERSION:3.0\r\n{body}\r\nEND:VCARD\r\n");
-    DavItem { href: href.into(), etag: Some(etag.into()), data: Some(data), gone: false }
+    DavItem { href: href.into(), etag: Some(etag.into()), data: Some(data), ..Default::default() }
   }
 
   fn files(dir: &Path) -> Vec<String> {

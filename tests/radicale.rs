@@ -34,11 +34,6 @@ fn start() -> Server {
   )
   .unwrap();
   let url = format!("http://127.0.0.1:{port}/test/contacts/");
-  std::fs::write(
-    root.join("cfg/vcfmt/config.toml"),
-    format!("url = \"{url}\"\nusername = \"test\"\npassword_command = \"echo secret\"\ndirectory = \"{r}/local\"\n"),
-  )
-  .unwrap();
   let child = Command::new("uvx")
     .args(["radicale", "--config"])
     .arg(root.join("radicale.cfg"))
@@ -84,7 +79,20 @@ fn server_get(s: &Server, name: &str) -> String {
 
 /// Run vcfmt, return (exit code, stdout).
 fn vcfmt(s: &Server, args: &[&str]) -> (i32, String) {
-  let out = Command::new(env!("CARGO_BIN_EXE_vcfmt")).args(args).env("XDG_CONFIG_HOME", s.root.join("cfg")).output().unwrap();
+  vcfmt_with_input(s, args, "")
+}
+
+fn vcfmt_with_input(s: &Server, args: &[&str], input: &str) -> (i32, String) {
+  use std::io::Write;
+  let mut child = Command::new(env!("CARGO_BIN_EXE_vcfmt"))
+    .args(args)
+    .env("XDG_CONFIG_HOME", s.root.join("cfg"))
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+  child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+  let out = child.wait_with_output().unwrap();
   let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
   eprintln!("$ vcfmt {}\n{stdout}", args.join(" "));
   (out.status.code().unwrap(), stdout)
@@ -108,6 +116,21 @@ fn files(dir: &Path) -> Vec<String> {
 #[ignore = "starts a Radicale server via uvx"]
 fn sync_against_radicale() {
   let s = start();
+
+  // login from the bare server URL: wrong password fails, discovery finds the address book
+  let root_url = s.url.trim_end_matches("test/contacts/").to_string();
+  let local_dir = local(&s).display().to_string();
+  let (code, out) = vcfmt_with_input(&s, &["login"], &format!("{root_url}\ntest\nwrong\n"));
+  assert_eq!(code, 2, "{out}");
+  let (code, out) = vcfmt_with_input(&s, &["login"], &format!("{root_url}\ntest\nsecret\n{local_dir}\n"));
+  assert_eq!(code, 0, "{out}");
+  assert!(out.contains("Found address book"), "{out}");
+  let config_path = s.root.join("cfg/vcfmt/config.toml");
+  let config = std::fs::read_to_string(&config_path).unwrap();
+  assert!(config.contains(&format!("url = \"{}\"", s.url)), "{config}");
+  use std::os::unix::fs::PermissionsExt;
+  assert_eq!(std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777, 0o600);
+
   put(&s, "a1.vcf", "FN:Jane Doe\nUID:a1\nTEL;TYPE=CELL:+436641234567\nEMAIL: Jane@Example.COM");
   put(&s, "b2.vcf", "UID:b2\nFN:Max Mustermann\nN:Mustermann;Max;;;");
 
