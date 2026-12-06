@@ -190,9 +190,7 @@ fn normalize(
         }
       };
       rules::check_card(&mut card, rules::Rule::all(), true, region, &mut |_| false);
-      let name = rules::sanitize_filename(&card.full_name().unwrap_or_default());
-      let name = if name.is_empty() { "unnamed".to_string() } else { name };
-      Ok((uid, vcard::format(&card), name, card))
+      Ok((uid, vcard::format(&card), rules::card_name(&card), card))
     }
     Kind::Calendar => {
       let cal = ical::parse(data)?;
@@ -472,11 +470,8 @@ fn target_name(dir: &Path, base: &str, kind: Kind, uid: &str, current: Option<&s
 
 /// Remove a file, then its directory if that is now empty (an event moved to another year).
 fn remove(dir: &Path, file: &str) -> std::io::Result<()> {
-  let path = dir.join(file);
-  std::fs::remove_file(&path)?;
-  if let Some(parent) = path.parent().filter(|p| *p != dir) {
-    let _ = std::fs::remove_dir(parent); // fails, as it should, when not empty
-  }
+  std::fs::remove_file(dir.join(file))?;
+  check::prune(dir, file);
   Ok(())
 }
 

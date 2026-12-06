@@ -1,4 +1,5 @@
 //! Lint rules. Per-card rules mutate the card when `fix` is set; directory rules only report.
+use crate::ical::Component;
 use crate::vcard::{Card, Prop};
 use phonenumber::{Mode, country};
 use std::collections::BTreeMap;
@@ -22,16 +23,20 @@ pub enum Rule {
   DuplicateEmail,
   /// Email addresses trimmed and lowercase
   Email,
-  /// Every contact has a UID (fix generates one)
+  /// Every contact and event has a UID (fix generates one)
   Uid,
   /// Every contact has a full name (FN)
   Fn,
-  /// Files named after the contact, e.g. Jane-Doe.vcf
+  /// Files named after the contact or event, e.g. Jane-Doe.vcf, 2026/2026-12-24-Christmas-Eve.ics
   Filename,
-  /// Same UID (error) or name, phone, email (note) in several contacts; fix merges same-name/UID contacts (asks)
+  /// Same UID (error) or name, phone, email (note) in several files; fix merges same-name/UID contacts (asks)
   Duplicates,
   /// Canonical property order, LF line endings, 75-octet folding
   Format,
+  /// Events have a start, and end (or are due) after they start
+  Dates,
+  /// Every TZID used has its VTIMEZONE in the file
+  Timezone,
 }
 
 impl Rule {
@@ -132,6 +137,59 @@ pub fn check_card(
   out
 }
 
+pub fn check_calendar(cal: &mut Component, rules: &[Rule], fix: bool) -> Vec<Finding> {
+  let mut out = vec![];
+  let items = |cal: &Component| cal.children.iter().filter(|c| c.name != "VTIMEZONE").count();
+  if rules.contains(&Rule::Uid) && cal.uid().is_none() && items(cal) > 0 {
+    if fix {
+      let uid = uuid::Uuid::new_v4().to_string();
+      for c in cal.children.iter_mut().filter(|c| c.name != "VTIMEZONE") {
+        c.props.retain(|p| p.name != "UID");
+        c.props.push(Prop::new("UID", &uid));
+      }
+    }
+    found(&mut out, "missing UID".into(), fix);
+  }
+  for c in cal.children.iter().filter(|c| c.name != "VTIMEZONE") {
+    let what = match c.get("RECURRENCE-ID") {
+      Some(r) => format!("{} (occurrence {r})", c.name),
+      None => c.name.clone(),
+    };
+    if rules.contains(&Rule::Dates) {
+      let start = c.props.iter().find(|p| p.name == "DTSTART");
+      if start.is_none() && c.name == "VEVENT" {
+        found(&mut out, format!("{what} has no DTSTART"), false);
+      }
+      let end = c.props.iter().find(|p| p.name == "DTEND" || p.name == "DUE");
+      if let (Some(s), Some(e)) = (start, end) {
+        // Only comparable as text in the same zone and form (date vs. date-time, local vs. UTC).
+        // ponytail: different TZIDs are not compared; needs a timezone database.
+        let zone = |p: &Prop| p.params.iter().find(|(k, _)| k == "TZID").map(|(_, v)| v.clone());
+        let form = |v: &str| (v.len(), v.ends_with('Z'));
+        if zone(s) == zone(e) && form(&s.value) == form(&e.value) && e.value < s.value {
+          found(&mut out, format!("{what}: {} {} is before DTSTART {}", e.name, e.value, s.value), false);
+        }
+      }
+    }
+  }
+  if rules.contains(&Rule::Timezone) {
+    let defined: Vec<&str> =
+      cal.children.iter().filter(|c| c.name == "VTIMEZONE").filter_map(|c| c.get("TZID")).collect();
+    let mut used: Vec<&str> = cal
+      .children
+      .iter()
+      .flat_map(|c| &c.props)
+      .flat_map(|p| p.params.iter().filter(|(k, _)| k == "TZID").map(|(_, v)| v.trim_matches('"')))
+      .collect();
+    used.sort();
+    used.dedup();
+    for tz in used.into_iter().filter(|tz| !defined.contains(tz)) {
+      found(&mut out, format!("TZID {tz:?} is used but has no VTIMEZONE"), false);
+    }
+  }
+  out
+}
+
 /// Comparison key for phone numbers: digits and leading '+' only.
 fn normalize_tel(v: &str) -> String {
   let v = v.strip_prefix("tel:").unwrap_or(v);
@@ -152,22 +210,23 @@ pub fn sanitize_filename(full_name: &str) -> String {
   cleaned.split_whitespace().collect::<Vec<_>>().join("-")
 }
 
-/// Ideal filename per card, deterministic and collision-free.
-/// Colliding names get `-<first 8 UID chars>`, except the card that already owns the plain name
+/// `Jane-Doe` (add `.vcf`), or `unnamed`.
+pub fn card_name(card: &Card) -> String {
+  let name = sanitize_filename(&card.full_name().unwrap_or_default());
+  if name.is_empty() { "unnamed".into() } else { name }
+}
+
+/// Ideal filename per card from its `base` name (see `card_name`, `ical::base_name`), deterministic and
+/// collision-free. Colliding names get `-<first 8 UID chars>`, except the card that already owns the plain name
 /// (or, if none does, the one with the smallest UID) - so adding a namesake never renames an existing file.
-pub fn ideal_filenames(cards: &[(&str, &Card)]) -> Vec<String> {
-  let base: Vec<String> = cards
-    .iter()
-    .map(|(_, c)| sanitize_filename(&c.full_name().unwrap_or_default()))
-    .map(|b| if b.is_empty() { "unnamed".into() } else { b })
-    .collect();
+pub fn ideal_filenames(cards: &[(&str, &Card)], base: Vec<String>, ext: &str) -> Vec<String> {
   let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
   for (i, b) in base.iter().enumerate() {
     groups.entry(b.as_str()).or_default().push(i);
   }
-  let mut out: Vec<String> = base.iter().map(|b| format!("{b}.vcf")).collect();
+  let mut out: Vec<String> = base.iter().map(|b| format!("{b}.{ext}")).collect();
   for (b, idx) in groups.into_iter().filter(|(_, idx)| idx.len() > 1) {
-    let plain = format!("{b}.vcf");
+    let plain = format!("{b}.{ext}");
     let uid = |i: usize| cards[i].1.uid().unwrap_or(cards[i].0).to_string();
     let keeper = idx
       .iter()
@@ -177,7 +236,7 @@ pub fn ideal_filenames(cards: &[(&str, &Card)]) -> Vec<String> {
     for i in idx.into_iter().filter(|&i| i != keeper) {
       let short: String =
         uid(i).trim_start_matches("urn:uuid:").chars().filter(|c| c.is_alphanumeric()).take(8).collect();
-      out[i] = format!("{b}-{short}.vcf");
+      out[i] = format!("{b}-{short}.{ext}");
     }
   }
   out
@@ -223,7 +282,7 @@ pub fn merge_candidates(cards: &[(&str, &Card)]) -> Vec<(usize, usize, &'static 
   }
   let rank = |i: usize| {
     let (file, card) = cards[i];
-    let plain = format!("{}.vcf", sanitize_filename(&card.full_name().unwrap_or_default()));
+    let plain = format!("{}.vcf", card_name(card));
     (file != plain, card.uid().unwrap_or(file).to_string())
   };
   let mut out: Vec<(usize, usize, &'static str)> = vec![];
@@ -345,10 +404,14 @@ mod tests {
     let b = card("UID:aaaaaaaa-2\nFN:Anna Huber");
     let c = card("UID:c\nFN:Other");
     // nobody owns the plain name: smallest UID gets it
-    let names = ideal_filenames(&[("x.vcf", &a), ("y.vcf", &b), ("z.vcf", &c)]);
+    let names = ideal_filenames(
+      &[("x.vcf", &a), ("y.vcf", &b), ("z.vcf", &c)],
+      vec![card_name(&a), card_name(&b), card_name(&c)],
+      "vcf",
+    );
     assert_eq!(names, ["Anna-Huber-bbbbbbbb.vcf", "Anna-Huber.vcf", "Other.vcf"]);
     // existing owner keeps it, regardless of order
-    let names = ideal_filenames(&[("y.vcf", &b), ("Anna-Huber.vcf", &a)]);
+    let names = ideal_filenames(&[("y.vcf", &b), ("Anna-Huber.vcf", &a)], vec![card_name(&b), card_name(&a)], "vcf");
     assert_eq!(names, ["Anna-Huber-aaaaaaaa.vcf", "Anna-Huber.vcf"]);
   }
 

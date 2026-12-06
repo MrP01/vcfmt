@@ -10,7 +10,7 @@ mod vcard;
 
 #[derive(Subcommand)]
 enum Commands {
-  /// Lint the vCards in the directory
+  /// Lint the vCards in the directory and the calendar files (.ics) below it
   Check {
     /// Rules to run (default: all)
     #[arg(value_enum)]

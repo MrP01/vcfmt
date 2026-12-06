@@ -256,7 +256,14 @@ fn sync_against_radicale() {
   assert_eq!(code, 0, "{out}");
   assert!(get_at(&format!("{cal_url}x1.ics")).contains("SUMMARY:Three Kings"));
   assert!(get_at(&format!("{cal_url}t1.ics")).contains("SUMMARY:Taxes"));
-  // a local edit does not rename the file (as with contacts, that is left to `check --fix`)
-  let (_, out) = vcfmt(&s, &["pull"]);
-  assert_eq!(ics_files(&cal_dir), ["2027/2027-01-06-Epiphany.ics", "undated/Taxes.ics"], "{out}");
+  // a local edit keeps the file name until `check --fix` renames it; the rename alone uploads nothing,
+  // the reformatted hand-written task does go up
+  let cal_arg = cal_dir.display().to_string();
+  let (code, out) = vcfmt(&s, &["-d", &cal_arg, "check", "--fix"]);
+  assert_eq!(code, 0, "{out}");
+  assert_eq!(ics_files(&cal_dir), ["2027/2027-01-06-Three-Kings.ics", "undated/Taxes.ics"], "{out}");
+  let (code, out) = vcfmt(&s, &["sync"]);
+  assert_eq!(code, 0, "{out}");
+  assert!(!out.contains("uploaded 2027") && !out.contains("deleted on server"), "{out}");
+  assert!(out.contains("uploaded undated/Taxes.ics"), "reformatted by check: {out}");
 }

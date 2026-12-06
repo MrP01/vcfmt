@@ -1,3 +1,4 @@
+use crate::ical;
 use crate::rules::{self, Confirm, Rule};
 use crate::vcard::{self, Card};
 use phonenumber::country;
@@ -35,7 +36,15 @@ pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
   std::fs::rename(tmp, path)
 }
 
-/// Lint (and with `fix`, repair) a directory with the given rules. Returns the number of violations left.
+/// Remove `file`'s directory below `dir` if it is now empty (an event moved to another year).
+pub fn prune(dir: &Path, file: &str) {
+  if let Some(parent) = dir.join(file).parent().filter(|p| *p != dir) {
+    let _ = std::fs::remove_dir(parent); // fails, as it should, when not empty
+  }
+}
+
+/// Lint (and with `fix`, repair) a directory with the given rules: `*.vcf` files in it, `*.ics` files below it.
+/// Returns the number of violations left.
 /// Fixed files are always written in canonical format, even when `Rule::Format` is not selected.
 pub fn run(dir: &Path, rules: &[Rule], fix: bool, region: country::Id, confirm: &mut Confirm) -> anyhow::Result<usize> {
   let (mut entries, errors) = load(dir)?;
@@ -96,10 +105,26 @@ pub fn run(dir: &Path, rules: &[Rule], fix: bool, region: country::Id, confirm: 
       log::warn!("{file}: note: {msg}");
     }
   }
-  let ideal = rules::ideal_filenames(&cards);
+  let ideal = rules::ideal_filenames(&cards, cards.iter().map(|(_, c)| rules::card_name(c)).collect(), "vcf");
+  let done =
+    entries.iter().zip(ideal).zip(changed).map(|((e, target), changed)| (e, vcard::format(&e.card), target, changed));
+  write_and_rename(dir, done.collect(), rules, fix, &mut report)?;
+  let files = entries.len() + errors.len() + run_calendars(dir, rules, fix, &mut report)?;
+  log::info!("Checked {files} files, {remaining} violations left.");
+  Ok(remaining)
+}
 
-  for ((e, target), changed) in entries.iter().zip(ideal).zip(changed) {
-    let formatted = vcard::format(&e.card);
+type Report<'a> = dyn FnMut(&str, &str, bool) + 'a;
+
+/// Last step of a check: per file (entry, formatted content, ideal name, changed by a fix), write and rename.
+fn write_and_rename(
+  dir: &Path,
+  files: Vec<(&Entry, String, String, bool)>,
+  rules: &[Rule],
+  fix: bool,
+  report: &mut Report,
+) -> anyhow::Result<()> {
+  for (e, formatted, target, changed) in files {
     let unformatted = rules.contains(&Rule::Format) && formatted != e.original;
     if fix && (changed || unformatted) {
       write_atomic(&dir.join(&e.filename), &formatted)?;
@@ -108,13 +133,47 @@ pub fn run(dir: &Path, rules: &[Rule], fix: bool, region: country::Id, confirm: 
       report(&e.filename, "not canonically formatted", fix);
     }
     if rules.contains(&Rule::Filename) && target != e.filename {
-      let renamed =
-        fix && !dir.join(&target).exists() && std::fs::rename(dir.join(&e.filename), dir.join(&target)).is_ok();
+      let (from, to) = (dir.join(&e.filename), dir.join(&target));
+      let renamed = fix
+        && !to.exists()
+        && std::fs::create_dir_all(to.parent().unwrap()).is_ok()
+        && std::fs::rename(from, to).is_ok();
+      if renamed {
+        prune(dir, &e.filename);
+      }
       report(&e.filename, &format!("should be named {target}"), renamed);
     }
   }
-  log::info!("Checked {} files, {remaining} violations left.", entries.len() + errors.len());
-  Ok(remaining)
+  Ok(())
+}
+
+/// The calendar half of `run`. Returns the number of files checked.
+fn run_calendars(dir: &Path, rules: &[Rule], fix: bool, report: &mut Report) -> anyhow::Result<usize> {
+  let (entries, errors) = ical::load(dir)?;
+  for (file, err) in &errors {
+    report(file, &format!("cannot parse: {err}"), false);
+  }
+  let mut cals: Vec<ical::Component> =
+    entries.iter().map(|e| ical::parse(&e.original)).collect::<anyhow::Result<_>>()?;
+  let mut changed = vec![false; cals.len()];
+  for ((e, cal), changed) in entries.iter().zip(&mut cals).zip(&mut changed) {
+    for f in rules::check_calendar(cal, rules, fix) {
+      *changed |= f.fixed;
+      report(&e.filename, &f.message, f.fixed);
+    }
+  }
+  let fields: Vec<Card> = cals.iter().map(ical::fields).collect();
+  let named: Vec<(&str, &Card)> = entries.iter().zip(&fields).map(|(e, f)| (e.filename.as_str(), f)).collect();
+  if rules.contains(&Rule::Duplicates) {
+    for (file, msg, _) in rules::duplicates(&named) {
+      report(&file, &msg, false); // only UIDs can collide: no FN, TEL or EMAIL in events
+    }
+  }
+  let ideal = rules::ideal_filenames(&named, cals.iter().map(ical::base_name).collect(), "ics");
+  let done = entries.iter().zip(&cals).zip(ideal).zip(changed);
+  let done = done.map(|(((e, cal), target), changed)| (e, ical::format(cal), target, changed)).collect();
+  write_and_rename(dir, done, rules, fix, report)?;
+  Ok(entries.len() + errors.len())
 }
 
 #[cfg(test)]
@@ -148,6 +207,38 @@ pub mod tests {
       std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
     assert_eq!(names, ["Anna-Huber.vcf", "Dr-John-O,-Smith.vcf", "Jürgen-Müller.vcf"]);
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn calendars_are_formatted_renamed_and_linted() {
+    let dir = temp_dir("check-ics");
+    let cal = |body: &str| format!("BEGIN:VCALENDAR\r\nPRODID:x\r\nVERSION:2.0\r\n{body}END:VCALENDAR\r\n");
+    std::fs::write(
+      dir.join("abc.ics"),
+      cal("BEGIN:VEVENT\r\nSUMMARY:Ski trip\r\nDTSTART;VALUE=DATE:20270210\r\nDTEND;VALUE=DATE:20270208\r\nEND:VEVENT\r\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("2020/.git")).unwrap();
+    std::fs::write(dir.join("2020/.git/ignored.ics"), "not a calendar").unwrap();
+    std::fs::write(
+      dir.join("2020/old-name.ics"),
+      cal("BEGIN:VEVENT\r\nUID:u2\r\nDTSTART;TZID=Europe/Vienna:20270301T090000\r\nSUMMARY:Dentist\r\nEND:VEVENT\r\n"),
+    )
+    .unwrap();
+    let all = Rule::all();
+    assert_eq!(
+      run(&dir, all, false, country::Id::AT, &mut |_| panic!()).unwrap(),
+      7,
+      "format x2, name x2, UID, dates, TZ"
+    );
+    run(&dir, all, true, country::Id::AT, &mut |_| panic!()).unwrap();
+    assert_eq!(run(&dir, all, false, country::Id::AT, &mut |_| panic!()).unwrap(), 2, "dates and TZ need a human");
+    let files: Vec<_> = ical::load(&dir).unwrap().0.into_iter().map(|e| e.filename).collect();
+    assert_eq!(files, ["2027/2027-02-10-Ski-trip.ics", "2027/2027-03-01-Dentist.ics"]);
+    assert!(!dir.join("2020/old-name.ics").exists() && dir.join("2020/.git").exists(), "dot-dirs are left alone");
+    let ski = std::fs::read_to_string(dir.join("2027/2027-02-10-Ski-trip.ics")).unwrap();
+    assert!(ski.starts_with("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:x\nBEGIN:VEVENT\nUID:"), "{ski}");
     std::fs::remove_dir_all(dir).unwrap();
   }
 
