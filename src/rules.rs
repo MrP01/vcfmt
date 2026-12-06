@@ -1,0 +1,233 @@
+//! Lint rules. Per-card rules mutate the card when `fix` is set; directory rules only report.
+use crate::vcard::{Card, Prop};
+use phonenumber::{Mode, country};
+use std::collections::BTreeMap;
+
+pub struct Finding {
+  pub message: String,
+  pub fixed: bool,
+}
+
+fn found(out: &mut Vec<Finding>, message: String, fixed: bool) {
+  out.push(Finding { message, fixed });
+}
+
+/// Asked before guessing a country code. Receives the question, returns whether to apply.
+pub type Confirm<'a> = dyn FnMut(&str) -> bool + 'a;
+
+pub fn check_card(card: &mut Card, fix: bool, region: country::Id, confirm: &mut Confirm) -> Vec<Finding> {
+  let mut out = vec![];
+  let name = card.full_name().unwrap_or_else(|| "(no name)".into());
+
+  if card.full_name().is_none() {
+    found(&mut out, "missing FN (full name)".into(), false);
+  }
+  if card.uid().is_none() {
+    if fix {
+      card.props.retain(|p| p.name != "UID");
+      card.props.push(Prop::new("UID", &uuid::Uuid::new_v4().to_string()));
+    }
+    found(&mut out, "missing UID".into(), fix);
+  }
+
+  for p in card.props.iter_mut().filter(|p| p.name == "TEL") {
+    let (scheme, number) = match p.value.strip_prefix("tel:") {
+      Some(n) => ("tel:", n.to_string()),
+      None => ("", p.value.clone()),
+    };
+    let label = p.params.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(",");
+    match phonenumber::parse(None, &number) {
+      Ok(n) if n.is_valid() => {
+        let ideal = n.format().mode(Mode::International).to_string();
+        if ideal != number {
+          found(&mut out, format!("TEL {label} {number:?} should be {ideal:?}"), fix);
+          if fix {
+            p.value = format!("{scheme}{ideal}");
+          }
+        }
+      }
+      _ => match phonenumber::parse(Some(region), &number) {
+        Ok(n) if n.is_valid() => {
+          let ideal = n.format().mode(Mode::International).to_string();
+          let apply = fix && confirm(&format!("{name}: TEL {number:?} has no country code. Use {ideal:?}?"));
+          if apply {
+            p.value = format!("{scheme}{ideal}");
+          }
+          found(&mut out, format!("TEL {label} {number:?} has no country code (maybe {ideal:?})"), apply);
+        }
+        _ => found(&mut out, format!("TEL {label} {number:?} is not a valid phone number"), false),
+      },
+    }
+  }
+
+  // Duplicate numbers within the card: keep the first occurrence.
+  let mut seen = vec![];
+  let mut dupes = vec![];
+  for (i, p) in card.props.iter().enumerate().filter(|(_, p)| p.name == "TEL") {
+    let key = normalize_tel(&p.value);
+    if seen.contains(&key) {
+      dupes.push(i);
+      found(&mut out, format!("TEL {:?} appears twice", p.value), fix);
+    } else {
+      seen.push(key);
+    }
+  }
+  if fix {
+    for i in dupes.into_iter().rev() {
+      card.props.remove(i);
+    }
+  }
+
+  for p in card.props.iter_mut().filter(|p| p.name == "EMAIL") {
+    let ideal = p.value.trim().to_lowercase();
+    if ideal != p.value {
+      found(&mut out, format!("EMAIL {:?} should be {ideal:?}", p.value), fix);
+      if fix {
+        p.value = ideal;
+      }
+    }
+  }
+  out
+}
+
+/// Comparison key for phone numbers: digits and leading '+' only.
+fn normalize_tel(v: &str) -> String {
+  let v = v.strip_prefix("tel:").unwrap_or(v);
+  v.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect()
+}
+
+/// `Jürgen Müller` -> `Jürgen-Müller.vcf`; keeps Unicode, drops characters unsafe in filenames.
+pub fn sanitize_filename(full_name: &str) -> String {
+  let cleaned: String = full_name
+    .chars()
+    .filter(|c| *c != '.' && !c.is_control())
+    .map(|c| if "/\\:*?\"<>|".contains(c) || c.is_whitespace() { ' ' } else { c })
+    .collect();
+  cleaned.split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+/// Ideal filename per card, deterministic and collision-free.
+/// Colliding names get `-<first 8 UID chars>`, except the card that already owns the plain name
+/// (or, if none does, the one with the smallest UID) - so adding a namesake never renames an existing file.
+pub fn ideal_filenames(cards: &[(&str, &Card)]) -> Vec<String> {
+  let base: Vec<String> = cards
+    .iter()
+    .map(|(_, c)| sanitize_filename(&c.full_name().unwrap_or_default()))
+    .map(|b| if b.is_empty() { "unnamed".into() } else { b })
+    .collect();
+  let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+  for (i, b) in base.iter().enumerate() {
+    groups.entry(b.as_str()).or_default().push(i);
+  }
+  let mut out: Vec<String> = base.iter().map(|b| format!("{b}.vcf")).collect();
+  for (b, idx) in groups.into_iter().filter(|(_, idx)| idx.len() > 1) {
+    let plain = format!("{b}.vcf");
+    let uid = |i: usize| cards[i].1.uid().unwrap_or(cards[i].0).to_string();
+    let keeper = idx
+      .iter()
+      .copied()
+      .find(|&i| cards[i].0 == plain)
+      .unwrap_or_else(|| *idx.iter().min_by_key(|&&i| uid(i)).unwrap());
+    for i in idx.into_iter().filter(|&i| i != keeper) {
+      let short: String = uid(i).trim_start_matches("urn:uuid:").chars().filter(|c| c.is_alphanumeric()).take(8).collect();
+      out[i] = format!("{b}-{short}.vcf");
+    }
+  }
+  out
+}
+
+/// Cross-card duplicates. Returns (filename, message, is_error): duplicate UIDs are errors, the rest notes.
+pub fn duplicates(cards: &[(&str, &Card)]) -> Vec<(String, String, bool)> {
+  let mut index: BTreeMap<(&str, String), Vec<&str>> = BTreeMap::new();
+  for (file, card) in cards {
+    let mut keys = vec![];
+    keys.extend(card.uid().map(|u| ("UID", u.to_string())));
+    keys.extend(card.full_name().map(|n| ("FN", n)));
+    keys.extend(card.props.iter().filter(|p| p.name == "TEL").map(|p| ("TEL", normalize_tel(&p.value))));
+    keys.extend(card.props.iter().filter(|p| p.name == "EMAIL").map(|p| ("EMAIL", p.value.trim().to_lowercase())));
+    keys.sort();
+    keys.dedup();
+    for k in keys {
+      index.entry(k).or_default().push(file);
+    }
+  }
+  let mut out = vec![];
+  for ((kind, value), files) in index.into_iter().filter(|(_, f)| f.len() > 1) {
+    for f in &files {
+      let others: Vec<_> = files.iter().filter(|o| *o != f).copied().collect();
+      out.push((f.to_string(), format!("{kind} {value:?} also in {}", others.join(", ")), kind == "UID"));
+    }
+  }
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::vcard::parse;
+
+  fn card(body: &str) -> Card {
+    parse(&format!("BEGIN:VCARD\nVERSION:3.0\n{body}\nEND:VCARD\n")).unwrap()
+  }
+
+  fn fix(c: &mut Card, answer: bool) -> Vec<Finding> {
+    check_card(c, true, country::Id::AT, &mut |_| answer)
+  }
+
+  #[test]
+  fn phone_numbers() {
+    let mut c = card("UID:1\nFN:A\nTEL:+436641234567\nTEL:0664 7654321\nTEL:tel:+43-1-5874321\nTEL:nope");
+    let f = check_card(&mut c.clone(), false, country::Id::AT, &mut |_| panic!("must not ask without --fix"));
+    assert_eq!(f.len(), 4);
+    assert!(f.iter().all(|f| !f.fixed));
+
+    let f = fix(&mut c.clone(), false);
+    assert_eq!(f.iter().filter(|f| f.fixed).count(), 2, "no country-code guess without confirmation");
+
+    let f = fix(&mut c, true);
+    assert_eq!(f.iter().filter(|f| !f.fixed).count(), 1, "only the invalid number remains");
+    let tels: Vec<_> = c.props.iter().filter(|p| p.name == "TEL").map(|p| p.value.as_str()).collect();
+    assert_eq!(tels, ["+43 664 1234567", "+43 664 7654321", "tel:+43 1 5874321", "nope"]);
+  }
+
+  #[test]
+  fn duplicate_tel_in_card_is_removed() {
+    let mut c = card("UID:1\nFN:A\nTEL;TYPE=CELL:+43 664 1234567\nTEL;TYPE=HOME:+436641234567");
+    fix(&mut c, false);
+    assert_eq!(c.props.iter().filter(|p| p.name == "TEL").count(), 1);
+    assert!(fix(&mut c, false).is_empty(), "fixing is idempotent");
+  }
+
+  #[test]
+  fn uid_fn_email() {
+    let mut c = card("EMAIL: Foo@Example.COM ");
+    let f = fix(&mut c, false);
+    assert_eq!(f.len(), 3);
+    assert_eq!(f.iter().filter(|f| !f.fixed).count(), 1, "missing FN is not fixable");
+    assert!(c.uid().is_some());
+    assert_eq!(c.get("EMAIL"), Some("foo@example.com"));
+  }
+
+  #[test]
+  fn filenames() {
+    assert_eq!(sanitize_filename(" Dr. Jürgen  Müller/Huber "), "Dr-Jürgen-Müller-Huber");
+    let a = card("UID:bbbbbbbb-1\nFN:Anna Huber");
+    let b = card("UID:aaaaaaaa-2\nFN:Anna Huber");
+    let c = card("UID:c\nFN:Other");
+    // nobody owns the plain name: smallest UID gets it
+    let names = ideal_filenames(&[("x.vcf", &a), ("y.vcf", &b), ("z.vcf", &c)]);
+    assert_eq!(names, ["Anna-Huber-bbbbbbbb.vcf", "Anna-Huber.vcf", "Other.vcf"]);
+    // existing owner keeps it, regardless of order
+    let names = ideal_filenames(&[("y.vcf", &b), ("Anna-Huber.vcf", &a)]);
+    assert_eq!(names, ["Anna-Huber-aaaaaaaa.vcf", "Anna-Huber.vcf"]);
+  }
+
+  #[test]
+  fn cross_card_duplicates() {
+    let a = card("UID:1\nFN:A\nTEL:+43 1 5874321");
+    let b = card("UID:1\nFN:B\nTEL:+4315874321");
+    let d = duplicates(&[("a.vcf", &a), ("b.vcf", &b)]);
+    assert_eq!(d.iter().filter(|x| x.2).count(), 2, "UID clash is an error for both files");
+    assert_eq!(d.len(), 4);
+  }
+}

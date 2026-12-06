@@ -1,0 +1,14 @@
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//Sabre//Sabre VObject 4.5.6//EN
+UID:6b1c2f9e-2a7d-4c1e-9b0a-3f6d1e2c4a5b
+FN:Jürgen Müller
+N:Müller;Jürgen;;;
+TEL;TYPE=CELL:0664 1234567
+TEL;TYPE=HOME,VOICE:+43 1 5874321
+EMAIL;TYPE=INTERNET: Juergen.Mueller@Example.COM 
+ADR;TYPE=HOME:;;Hauptstraße 1;Wien;;1010;Österreich
+NOTE:Met at the conference\, very nice\nsecond line with a lot of words so that it
+  must be folded across several lines when it is written out again
+REV;VALUE=DATE-AND-OR-TIME:20250101T120000Z
+END:VCARD

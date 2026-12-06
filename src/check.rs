@@ -1,0 +1,114 @@
+use crate::rules::{self, Confirm};
+use crate::vcard::{self, Card};
+use phonenumber::country;
+use std::path::Path;
+
+pub struct Entry {
+  pub filename: String,
+  pub original: String,
+  pub card: Card,
+}
+
+/// Load all `*.vcf` files in `dir`. Unparseable files are returned as (filename, error).
+pub fn load(dir: &Path) -> anyhow::Result<(Vec<Entry>, Vec<(String, String)>)> {
+  let (mut entries, mut errors) = (vec![], vec![]);
+  for e in dir.read_dir()? {
+    let e = e?;
+    let filename = e.file_name().to_string_lossy().into_owned();
+    if !filename.ends_with(".vcf") || !e.file_type()?.is_file() {
+      continue;
+    }
+    let original = std::fs::read_to_string(e.path())?;
+    match vcard::parse(&original) {
+      Ok(card) => entries.push(Entry { filename, original, card }),
+      Err(err) => errors.push((filename, err.to_string())),
+    }
+  }
+  entries.sort_by(|a, b| a.filename.cmp(&b.filename));
+  Ok((entries, errors))
+}
+
+/// Write via temp file + rename so a crash never leaves a half-written card.
+pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+  let tmp = path.with_file_name(format!(".{}.tmp", path.file_name().unwrap().to_string_lossy()));
+  std::fs::write(&tmp, content)?;
+  std::fs::rename(tmp, path)
+}
+
+/// Lint (and with `fix`, repair) a directory. Returns the number of violations left.
+pub fn run(dir: &Path, fix: bool, region: country::Id, confirm: &mut Confirm) -> anyhow::Result<usize> {
+  let (mut entries, errors) = load(dir)?;
+  let mut remaining = 0;
+  let mut report = |file: &str, msg: &str, fixed: bool| {
+    if fixed {
+      log::info!("{file}: fixed: {msg}");
+    } else {
+      log::warn!("{file}: {msg}");
+      remaining += 1;
+    }
+  };
+  for (file, err) in &errors {
+    report(file, &format!("cannot parse: {err}"), false);
+  }
+
+  for e in entries.iter_mut() {
+    for f in rules::check_card(&mut e.card, fix, region, confirm) {
+      report(&e.filename, &f.message, f.fixed);
+    }
+  }
+
+  let cards: Vec<(&str, &Card)> = entries.iter().map(|e| (e.filename.as_str(), &e.card)).collect();
+  for (file, msg, is_error) in rules::duplicates(&cards) {
+    if is_error {
+      report(&file, &msg, false);
+    } else {
+      log::warn!("{file}: note: {msg}");
+    }
+  }
+  let ideal = rules::ideal_filenames(&cards);
+
+  for (e, target) in entries.iter().zip(ideal) {
+    let formatted = vcard::format(&e.card);
+    if formatted != e.original {
+      if fix {
+        write_atomic(&dir.join(&e.filename), &formatted)?;
+      }
+      report(&e.filename, "not canonically formatted", fix);
+    }
+    if target != e.filename {
+      let renamed = fix && !dir.join(&target).exists() && std::fs::rename(dir.join(&e.filename), dir.join(&target)).is_ok();
+      report(&e.filename, &format!("should be named {target}"), renamed);
+    }
+  }
+  log::info!("Checked {} files, {remaining} violations left.", entries.len() + errors.len());
+  Ok(remaining)
+}
+
+#[cfg(test)]
+pub mod tests {
+  use super::*;
+
+  pub fn temp_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("vcfmt-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+  }
+
+  #[test]
+  fn fix_then_check_is_clean() {
+    let dir = temp_dir("check");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for f in std::fs::read_dir(fixtures).unwrap() {
+      let f = f.unwrap();
+      std::fs::copy(f.path(), dir.join(f.file_name())).unwrap();
+    }
+    assert!(run(&dir, false, country::Id::AT, &mut |_| true).unwrap() > 0);
+    run(&dir, true, country::Id::AT, &mut |_| true).unwrap();
+    assert_eq!(run(&dir, false, country::Id::AT, &mut |_| panic!()).unwrap(), 0);
+    let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["Anna-Huber.vcf", "Dr-John-O,-Smith.vcf", "Jürgen-Müller.vcf"]);
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+}

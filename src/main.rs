@@ -1,19 +1,21 @@
 use clap::{Parser, Subcommand};
-use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
+use std::io::{BufRead, IsTerminal, Write};
 
-use crate::{
-  checker::VCardDirectoryChecker,
-  rules::{PerContactRule, file_structure::PhoneFormatRule},
-};
-mod checker;
+mod check;
 mod rules;
 mod utils;
+mod vcard;
 
 #[derive(Subcommand)]
 enum Commands {
+  /// Lint the vCards in the directory
   Check {
-    #[arg(long, default_value = "false")]
+    /// Apply fixes (asks before guessing country codes)
+    #[arg(long)]
     fix: bool,
+    /// Region assumed for numbers without country code (ISO 3166 code)
+    #[arg(long, default_value = "AT")]
+    region: String,
   },
 }
 
@@ -24,45 +26,58 @@ struct Cli {
   directory: String,
 
   #[command(subcommand)]
-  command: Option<Commands>,
+  command: Commands,
 }
 
-fn run() -> anyhow::Result<()> {
-  let args = Cli::parse();
-  let directory = std::fs::canonicalize(args.directory)?;
-  log::info!("Welcome! Using {} as directory", directory.to_str().unwrap());
-  match &args.command {
-    Some(Commands::Check { fix }) => {
-      if *fix {
-        log::info!("Running check with fix mode on");
+/// Interactive y/N/a/q prompt; never says yes when stdin is not a terminal.
+fn terminal_confirm() -> impl FnMut(&str) -> bool {
+  let interactive = std::io::stdin().is_terminal();
+  let (mut all, mut quit) = (false, false);
+  move |question| {
+    if !interactive || quit {
+      return false;
+    }
+    if all {
+      return true;
+    }
+    print!("{question} [y/N/a=all/q=quit] ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).ok();
+    match line.trim() {
+      "y" | "Y" => true,
+      "a" | "A" => {
+        all = true;
+        true
       }
-      let mut checker = VCardDirectoryChecker::new(directory);
-      checker.load()?;
-      checker.files.par_iter_mut().for_each(|(filename, contact)| {
-        let mut changed = false;
-        match PhoneFormatRule::apply(&checker.path, filename, contact, *fix) {
-          Ok(change_made) => changed |= change_made,
-          Err(e) => log::error!("Encountered error {e} on {filename}"),
-        };
-        if changed {
-          std::fs::write(checker.path.join(filename), vobject::write_component(contact)).expect("Write");
-        }
-      });
+      "q" | "Q" => {
+        quit = true;
+        false
+      }
+      _ => false,
     }
-    None => {
-      log::error!("Please enter a command! :)");
+  }
+}
+
+fn run() -> anyhow::Result<bool> {
+  let args = Cli::parse();
+  let directory = std::fs::canonicalize(&args.directory)?;
+  match args.command {
+    Commands::Check { fix, region } => {
+      let region = region.to_uppercase().parse().map_err(|_| anyhow::anyhow!("unknown region {region:?}"))?;
+      Ok(check::run(&directory, fix, region, &mut terminal_confirm())? == 0)
     }
-  };
-  Ok(())
+  }
 }
 
 fn main() {
   utils::setup_logging();
   match run() {
-    Ok(()) => {}
+    Ok(true) => {}
+    Ok(false) => std::process::exit(1),
     Err(err) => {
-      log::error!("{}", err);
-      std::process::exit(1);
+      log::error!("{err:#}");
+      std::process::exit(2);
     }
   }
 }
