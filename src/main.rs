@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use std::io::{BufRead, IsTerminal, Write};
 
 mod check;
+mod ical;
 mod rules;
 mod sync;
 mod utils;
@@ -18,15 +19,15 @@ enum Commands {
     #[arg(long)]
     fix: bool,
   },
-  /// Set up the CardDAV server, credentials and local directory
+  /// Set up the CardDAV/CalDAV server, credentials, address book, calendars and local directories
   Login,
-  /// Fetch server changes into the directory (formatted, named after the contact)
+  /// Fetch server changes into the directories (formatted, named after the contact or event)
   Pull {
     /// Resolve conflicts (changed on both sides) in favour of one side instead of skipping them
     #[arg(long)]
     prefer: Option<sync::Prefer>,
   },
-  /// Upload local changes (edits, new cards, deletions) to the server
+  /// Upload local changes (edits, new cards and events, deletions) to the server
   Push,
   /// Pull, then push
   Sync {
@@ -38,7 +39,8 @@ enum Commands {
 #[derive(Parser)]
 #[command(arg_required_else_help = true)]
 struct Cli {
-  /// vCard directory [default: `directory` from ~/.config/vcfmt/config.toml for pull/push/sync, else .]
+  /// vCard directory [default: .]. For pull/push/sync: sync only the address book, into this directory
+  /// instead of the one in ~/.config/vcfmt/config.toml
   #[arg(short, long)]
   directory: Option<String>,
 
@@ -113,35 +115,91 @@ fn ask_password() -> anyhow::Result<String> {
   Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// Parse "1 3", "all" or "none" into indices of `n` choices.
+fn pick_many(answer: &str, n: usize) -> anyhow::Result<Vec<usize>> {
+  match answer {
+    "all" => Ok((0..n).collect()),
+    "none" => Ok(vec![]),
+    _ => answer
+      .split([' ', ','])
+      .filter(|w| !w.is_empty())
+      .map(|w| w.parse::<usize>().ok().filter(|i| (1..=n).contains(i)).map(|i| i - 1))
+      .map(|i| i.ok_or_else(|| anyhow::anyhow!("pick numbers from 1 to {n}, `all` or `none`")))
+      .collect(),
+  }
+}
+
 fn login() -> anyhow::Result<()> {
   let old = sync::Config::load().ok();
-  let url = ask("Server or address book URL", old.as_ref().map(|c| c.url.as_str()))?;
+  let old_url = old.as_ref().and_then(|c| c.url.clone().or_else(|| c.calendars.first().map(|k| k.url.clone())));
+  let url = ask("Server, address book or calendar URL", old_url.as_deref())?;
   let username = ask("Username", old.as_ref().map(|c| c.username.as_str()))?;
   let password = ask_password()?;
   let dav = sync::Dav::new(&url, &username, &password)?;
-  let books = dav.discover()?;
-  let label = |(name, href): &(String, String)| {
+  let found = dav.discover()?;
+  let label = |(_, name, href): &&(sync::Kind, String, String)| {
     if name.is_empty() { href.clone() } else { format!("{name} ({href})") }
   };
-  let href = match books.as_slice() {
-    [] => anyhow::bail!("logged in, but found no address books"),
+  let books: Vec<_> = found.iter().filter(|f| f.0 == sync::Kind::Contacts).collect();
+  let cals: Vec<_> = found.iter().filter(|f| f.0 == sync::Kind::Calendar).collect();
+  let book = match books.as_slice() {
+    [] => None,
     [one] => {
       println!("Found address book {}", label(one));
-      one.1.clone()
+      Some(one)
     }
     _ => {
       for (i, b) in books.iter().enumerate() {
         println!("  {}) {}", i + 1, label(b));
       }
       let pick: usize = ask("Address book", Some("1"))?.parse()?;
-      books.get(pick.wrapping_sub(1)).ok_or_else(|| anyhow::anyhow!("no address book {pick}"))?.1.clone()
+      Some(books.get(pick.wrapping_sub(1)).ok_or_else(|| anyhow::anyhow!("no address book {pick}"))?)
     }
   };
-  let directory = ask("Local directory", Some(old.as_ref().map_or("~/contacts", |c| c.directory.as_str())))?;
-  let config =
-    sync::Config { url: dav.url(&href), username, password: Some(password), password_command: None, directory };
+  let directory = match book {
+    Some(_) => {
+      let default = old.as_ref().and_then(|c| c.directory.as_deref()).unwrap_or("~/contacts");
+      Some(ask("Local directory", Some(default))?)
+    }
+    None => None,
+  };
+
+  let mut calendars: Vec<sync::Calendar> = vec![];
+  if !cals.is_empty() {
+    println!("Calendars:");
+    for (i, c) in cals.iter().enumerate() {
+      println!("  {}) {}", i + 1, label(c));
+    }
+    let picks = pick_many(&ask("Calendars to sync (numbers, `all` or `none`)", Some("all"))?, cals.len())?;
+    if !picks.is_empty() {
+      let parent = ask("Local directory for calendars, one subdirectory each", Some("~/calendars"))?;
+      for i in picks {
+        let (_, name, href) = cals[i];
+        let base = rules::sanitize_filename(name);
+        let base =
+          if base.is_empty() { href.trim_end_matches('/').rsplit('/').next().unwrap_or("calendar") } else { &base };
+        // Two calendars in one directory would delete each other's events.
+        let mut directory = format!("{}/{base}", parent.trim_end_matches('/'));
+        while calendars.iter().any(|c| c.directory == directory) {
+          directory.push_str("-2");
+        }
+        calendars.push(sync::Calendar { url: dav.url(href), directory });
+      }
+    }
+  }
+  if book.is_none() && calendars.is_empty() {
+    anyhow::bail!("logged in, but found no address books or calendars to sync");
+  }
+  let config = sync::Config {
+    url: book.map(|b| dav.url(&b.2)),
+    username,
+    password: Some(password),
+    password_command: None,
+    directory,
+    calendars,
+  };
   let path = config.save()?;
-  println!("Saved {}. Run `vcfmt pull` to fetch your contacts.", path.display());
+  println!("Saved {}. Run `vcfmt pull` to fetch your contacts and calendars.", path.display());
   Ok(())
 }
 
@@ -158,21 +216,33 @@ fn run() -> anyhow::Result<bool> {
     return Ok(true);
   }
   let config = sync::Config::load()?;
-  let directory = match args.directory {
-    Some(d) => d.into(),
-    None => config.directory()?,
-  };
-  std::fs::create_dir_all(&directory)?;
-  let dav = sync::Dav::from_config(&config)?;
-  let mut status = sync::Status::load(&directory)?;
-  let problems = match args.command {
-    Commands::Pull { prefer } => sync::pull(&dav, &directory, &mut status, prefer, region)?,
-    Commands::Push => sync::push(&dav, &directory, &mut status)?,
-    Commands::Sync { prefer } => {
-      sync::pull(&dav, &directory, &mut status, prefer, region)? + sync::push(&dav, &directory, &mut status)?
+  let mut collections = config.collections()?;
+  if let Some(d) = args.directory {
+    collections.retain(|c| c.0 == sync::Kind::Contacts);
+    for c in &mut collections {
+      c.2 = d.clone().into();
     }
-    Commands::Check { .. } | Commands::Login => unreachable!(),
-  };
+  }
+  if collections.is_empty() {
+    anyhow::bail!("nothing to sync: no address book or calendars configured (run `vcfmt login`)");
+  }
+  let password = config.password()?;
+  let mut problems = 0;
+  for (kind, url, directory) in collections {
+    log::info!("{}:", directory.display());
+    std::fs::create_dir_all(&directory)?;
+    let dav = sync::Dav::new(&url, &config.username, &password)?;
+    let mut status = sync::Status::load(&directory)?;
+    problems += match args.command {
+      Commands::Pull { prefer } => sync::pull(kind, &dav, &directory, &mut status, prefer, region)?,
+      Commands::Push => sync::push(kind, &dav, &directory, &mut status)?,
+      Commands::Sync { prefer } => {
+        sync::pull(kind, &dav, &directory, &mut status, prefer, region)?
+          + sync::push(kind, &dav, &directory, &mut status)?
+      }
+      Commands::Check { .. } | Commands::Login => unreachable!(),
+    };
+  }
   Ok(problems == 0)
 }
 

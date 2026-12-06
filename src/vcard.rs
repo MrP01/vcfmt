@@ -103,7 +103,8 @@ fn parse_line(line: &str) -> anyhow::Result<Prop> {
   Ok(Prop { group, name: name.to_uppercase(), params, value: value.to_string() })
 }
 
-pub fn parse(input: &str) -> anyhow::Result<Card> {
+/// Unfold and parse every content line (shared with the iCalendar parser).
+pub(crate) fn content_lines(input: &str) -> anyhow::Result<Vec<Prop>> {
   // Unfold: continuation lines start with space/tab; vCard 2.1 quoted-printable uses a trailing '='.
   let mut lines: Vec<String> = vec![];
   for raw in input.split('\n') {
@@ -118,7 +119,11 @@ pub fn parse(input: &str) -> anyhow::Result<Card> {
       _ => lines.push(raw.to_string()),
     }
   }
-  let mut props = lines.iter().map(|l| parse_line(l)).collect::<anyhow::Result<Vec<_>>>()?;
+  lines.iter().map(|l| parse_line(l)).collect()
+}
+
+pub fn parse(input: &str) -> anyhow::Result<Card> {
+  let mut props = content_lines(input)?;
   let is = |p: Option<&Prop>, name: &str| p.is_some_and(|p| p.name == name && p.value.eq_ignore_ascii_case("VCARD"));
   if !is(props.first(), "BEGIN") || !is(props.last(), "END") {
     bail!("not a single BEGIN:VCARD ... END:VCARD block");
@@ -168,28 +173,33 @@ pub fn format(card: &Card) -> String {
   props.sort_by(|a, b| order(&a.name).cmp(&order(&b.name)));
   let mut out = String::from("BEGIN:VCARD\n");
   for p in props {
-    let mut line = String::new();
-    if let Some(g) = &p.group {
-      line.push_str(g);
-      line.push('.');
-    }
-    line.push_str(&p.name);
-    let mut params: Vec<_> = p.params.iter().collect();
-    params.sort_by(|a, b| a.0.cmp(&b.0));
-    for (k, v) in params {
-      line.push(';');
-      if !k.is_empty() {
-        line.push_str(k);
-        line.push('=');
-      }
-      line.push_str(v);
-    }
-    line.push(':');
-    line.push_str(&p.value);
-    fold(&line, &mut out);
+    write_prop(p, &mut out);
   }
   out.push_str("END:VCARD\n");
   out
+}
+
+/// One property as folded content line(s), parameters sorted by key.
+pub(crate) fn write_prop(p: &Prop, out: &mut String) {
+  let mut line = String::new();
+  if let Some(g) = &p.group {
+    line.push_str(g);
+    line.push('.');
+  }
+  line.push_str(&p.name);
+  let mut params: Vec<_> = p.params.iter().collect();
+  params.sort_by(|a, b| a.0.cmp(&b.0));
+  for (k, v) in params {
+    line.push(';');
+    if !k.is_empty() {
+      line.push_str(k);
+      line.push('=');
+    }
+    line.push_str(v);
+  }
+  line.push(':');
+  line.push_str(&p.value);
+  fold(&line, out);
 }
 
 /// Property names whose set of values differs between two cards (for change reports).

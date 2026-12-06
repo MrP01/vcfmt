@@ -1,8 +1,9 @@
-//! Two-way CardDAV sync, modelled on vdirsyncer, but local files are named after the contact.
+//! Two-way CardDAV/CalDAV sync, modelled on vdirsyncer, but local files are named after the contact
+//! (`Jane-Doe.vcf`) or the event (`2026/2026-12-24-Christmas-dinner.ics`).
 //! State lives in `<dir>/.vcfmt/status.json`, keyed by UID; filenames are found by scanning.
 use crate::check::{self, Entry};
-use crate::rules;
-use crate::vcard::{self, Prop};
+use crate::vcard::{self, Card, Prop};
+use crate::{ical, rules};
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use phonenumber::country;
@@ -11,10 +12,18 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Calendar {
+  /// Calendar collection URL, e.g. https://cloud.example.com/remote.php/dav/calendars/me/personal/
+  pub url: String,
+  pub directory: String,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Config {
   /// Address book collection URL, e.g. https://cloud.example.com/remote.php/dav/addressbooks/users/me/contacts/
-  pub url: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
   pub username: String,
   /// Stored by `vcfmt login` (the file is chmod 600)
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -22,7 +31,11 @@ pub struct Config {
   /// Alternative to `password`: shell command printing it, e.g. `pass show carddav`
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub password_command: Option<String>,
-  pub directory: String,
+  /// Local directory of the address book
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub directory: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub calendars: Vec<Calendar>,
 }
 
 impl Config {
@@ -63,12 +76,26 @@ impl Config {
     Ok(String::from_utf8(out.stdout)?.trim_end_matches(['\r', '\n']).to_string())
   }
 
-  pub fn directory(&self) -> anyhow::Result<PathBuf> {
-    Ok(match self.directory.strip_prefix("~/") {
-      Some(rest) => home()?.join(rest),
-      None => PathBuf::from(&self.directory),
-    })
+  /// (kind, collection URL, local directory) for the address book and every calendar.
+  pub fn collections(&self) -> anyhow::Result<Vec<(Kind, String, PathBuf)>> {
+    let mut out = vec![];
+    if let Some(url) = &self.url {
+      let dir = self.directory.as_deref().ok_or_else(|| anyhow!("config has `url` but no `directory`"))?;
+      out.push((Kind::Contacts, url.clone(), expand(dir)?));
+    }
+    for c in &self.calendars {
+      out.push((Kind::Calendar, c.url.clone(), expand(&c.directory)?));
+    }
+    Ok(out)
   }
+}
+
+/// Resolve a leading `~/`.
+pub fn expand(path: &str) -> anyhow::Result<PathBuf> {
+  Ok(match path.strip_prefix("~/") {
+    Some(rest) => home()?.join(rest),
+    None => PathBuf::from(path),
+  })
 }
 
 fn home() -> anyhow::Result<PathBuf> {
@@ -122,6 +149,59 @@ pub enum Prefer {
   Local,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+  Contacts,
+  Calendar,
+}
+
+impl Kind {
+  pub fn ext(self) -> &'static str {
+    match self {
+      Kind::Contacts => "vcf",
+      Kind::Calendar => "ics",
+    }
+  }
+
+  fn content_type(self) -> &'static str {
+    match self {
+      Kind::Contacts => "text/vcard; charset=utf-8",
+      Kind::Calendar => "text/calendar; charset=utf-8",
+    }
+  }
+}
+
+/// A server item ready to store: (UID, formatted file, file name without extension, fields for change reports).
+fn normalize(
+  kind: Kind,
+  data: &str,
+  href: &str,
+  region: country::Id,
+) -> anyhow::Result<(String, String, String, Card)> {
+  match kind {
+    Kind::Contacts => {
+      let mut card = vcard::parse(data)?;
+      let uid = match card.uid() {
+        Some(u) => u.to_string(),
+        None => {
+          let base = href.rsplit('/').next().unwrap_or(href).trim_end_matches(".vcf").to_string();
+          card.props.push(Prop::new("UID", &base));
+          base
+        }
+      };
+      rules::check_card(&mut card, rules::Rule::all(), true, region, &mut |_| false);
+      let name = rules::sanitize_filename(&card.full_name().unwrap_or_default());
+      let name = if name.is_empty() { "unnamed".to_string() } else { name };
+      Ok((uid, vcard::format(&card), name, card))
+    }
+    Kind::Calendar => {
+      let cal = ical::parse(data)?;
+      let uid = cal.uid().ok_or_else(|| anyhow!("no UID"))?.to_string();
+      Ok((uid, ical::format(&cal), ical::base_name(&cal), ical::fields(&cal)))
+    }
+  }
+}
+
 // ---------------------------------------------------------------- WebDAV
 
 #[derive(Default, Debug, PartialEq)]
@@ -133,8 +213,10 @@ pub struct DavItem {
   pub gone: bool,
   // discovery
   pub principal: Option<String>,
-  pub home: Option<String>,
-  pub is_addressbook: bool,
+  /// addressbook-home-set / calendar-home-set
+  pub homes: Vec<String>,
+  /// Address book or calendar collection
+  pub kind: Option<Kind>,
   pub name: Option<String>,
 }
 
@@ -152,10 +234,8 @@ pub fn parse_multistatus(xml: &str) -> anyhow::Result<(Vec<DavItem>, Option<Stri
         stack.push(e.local_name().as_ref().to_string());
         text.clear();
       }
-      Event::Empty(e)
-        if e.local_name().as_ref() == "addressbook" && stack.last().is_some_and(|p| p == "resourcetype") =>
-      {
-        cur.is_addressbook = true
+      Event::Empty(e) if stack.last().is_some_and(|p| p == "resourcetype") => {
+        cur.kind = collection_kind(e.local_name().as_ref()).or(cur.kind)
       }
       Event::Text(t) => text.push_str(&t),
       Event::GeneralRef(r) => text.push_str(&format!("&{};", &*r)),
@@ -170,11 +250,11 @@ pub fn parse_multistatus(xml: &str) -> anyhow::Result<(Vec<DavItem>, Option<Stri
           ("response", "status") => cur.gone = value.contains(" 404"),
           ("propstat", "status") => prop_ok = value.contains(" 200"),
           ("prop", "getetag") => prop_etag = Some(value.trim().to_string()),
-          ("prop", "address-data") => prop_data = Some(value),
+          ("prop", "address-data" | "calendar-data") => prop_data = Some(value),
           ("prop", "displayname") if !value.trim().is_empty() => cur.name = Some(value.trim().to_string()),
           ("current-user-principal", "href") => cur.principal = Some(value.trim().to_string()),
-          ("addressbook-home-set", "href") => cur.home = Some(value.trim().to_string()),
-          ("resourcetype", "addressbook") => cur.is_addressbook = true,
+          ("addressbook-home-set" | "calendar-home-set", "href") => cur.homes.push(value.trim().to_string()),
+          ("resourcetype", kind) => cur.kind = collection_kind(kind).or(cur.kind),
           ("response", "propstat") => {
             if prop_ok {
               cur.etag = prop_etag.take().or(cur.etag.take());
@@ -194,6 +274,14 @@ pub fn parse_multistatus(xml: &str) -> anyhow::Result<(Vec<DavItem>, Option<Stri
   Ok((items, token))
 }
 
+fn collection_kind(resourcetype: &str) -> Option<Kind> {
+  match resourcetype {
+    "addressbook" => Some(Kind::Contacts),
+    "calendar" => Some(Kind::Calendar),
+    _ => None,
+  }
+}
+
 fn xml_escape(s: &str) -> String {
   quick_xml::escape::escape(s).into_owned()
 }
@@ -207,10 +295,6 @@ pub struct Dav {
 }
 
 impl Dav {
-  pub fn from_config(config: &Config) -> anyhow::Result<Dav> {
-    Dav::new(&config.url, &config.username, &config.password()?)
-  }
-
   pub fn new(url: &str, username: &str, password: &str) -> anyhow::Result<Dav> {
     let auth = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
     let url = if url.ends_with('/') { url.to_string() } else { format!("{url}/") };
@@ -278,7 +362,7 @@ impl Dav {
   /// PROPFIND returning all responses (including collections), empty on non-207.
   fn propfind(&self, href: &str, depth: &str, props: &str) -> anyhow::Result<Vec<DavItem>> {
     let body = format!(
-      r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop>{props}</d:prop></d:propfind>"#
+      r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:prop>{props}</d:prop></d:propfind>"#
     );
     let headers = [("Depth", depth), ("Content-Type", "application/xml; charset=utf-8")];
     let (status, _, text) = self.request("PROPFIND", href, &headers, body)?;
@@ -289,26 +373,37 @@ impl Dav {
     Ok(parse_multistatus(&text)?.0)
   }
 
-  /// CardDAV discovery (RFC 6764) from whatever URL the user typed: the address book itself,
-  /// or the server root, via current-user-principal -> addressbook-home-set. Returns (name, href).
-  pub fn discover(&self) -> anyhow::Result<Vec<(String, String)>> {
+  /// CardDAV/CalDAV discovery (RFC 6764) from whatever URL the user typed: an address book or calendar itself,
+  /// or the server root, via current-user-principal -> addressbook-home-set and calendar-home-set.
+  /// Returns (kind, name, href).
+  pub fn discover(&self) -> anyhow::Result<Vec<(Kind, String, String)>> {
     let props = "<d:current-user-principal/><d:resourcetype/><d:displayname/>";
-    for start in [self.path.as_str(), "/.well-known/carddav", "/remote.php/dav/"] {
+    for start in [self.path.as_str(), "/.well-known/carddav", "/.well-known/caldav", "/remote.php/dav/"] {
       let Some(item) = self.propfind(start, "0", props)?.into_iter().next() else {
         continue;
       };
-      if item.is_addressbook {
-        return Ok(vec![(item.name.unwrap_or_default(), item.href)]);
+      if let Some(kind) = item.kind {
+        return Ok(vec![(kind, item.name.unwrap_or_default(), item.href)]);
       }
       let Some(principal) = item.principal else { continue };
-      let home = self.propfind(&principal, "0", "<c:addressbook-home-set/>")?.into_iter().find_map(|i| i.home);
-      let Some(home) = home else { continue };
-      let books = self.propfind(&home, "1", "<d:resourcetype/><d:displayname/>")?;
-      return Ok(
-        books.into_iter().filter(|b| b.is_addressbook).map(|b| (b.name.unwrap_or_default(), b.href)).collect(),
-      );
+      let homes = "<c:addressbook-home-set/><cal:calendar-home-set/>";
+      let mut homes: Vec<String> = self.propfind(&principal, "0", homes)?.into_iter().flat_map(|i| i.homes).collect();
+      homes.sort();
+      homes.dedup();
+      if homes.is_empty() {
+        continue;
+      }
+      let mut found = vec![];
+      for home in homes {
+        for c in self.propfind(&home, "1", "<d:resourcetype/><d:displayname/>")? {
+          if let Some(kind) = c.kind {
+            found.push((kind, c.name.unwrap_or_default(), c.href));
+          }
+        }
+      }
+      return Ok(found);
     }
-    bail!("no CardDAV service found at {}{}", self.origin, self.path)
+    bail!("no CardDAV or CalDAV service found at {}{}", self.origin, self.path)
   }
 
   pub fn url(&self, href: &str) -> String {
@@ -345,14 +440,18 @@ impl Dav {
     Ok((items, None, true))
   }
 
-  pub fn multiget(&self, hrefs: &[String]) -> anyhow::Result<Vec<DavItem>> {
+  pub fn multiget(&self, kind: Kind, hrefs: &[String]) -> anyhow::Result<Vec<DavItem>> {
+    let (report, ns, data) = match kind {
+      Kind::Contacts => ("addressbook-multiget", "urn:ietf:params:xml:ns:carddav", "address-data"),
+      Kind::Calendar => ("calendar-multiget", "urn:ietf:params:xml:ns:caldav", "calendar-data"),
+    };
     let mut out = vec![];
     for chunk in hrefs.chunks(100) {
       let hrefs: String = chunk.iter().map(|h| format!("<d:href>{}</d:href>", xml_escape(h))).collect();
       let body = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop>{hrefs}</c:addressbook-multiget>"#
+        r#"<?xml version="1.0" encoding="utf-8"?><c:{report} xmlns:d="DAV:" xmlns:c="{ns}"><d:prop><d:getetag/><c:{data}/></d:prop>{hrefs}</c:{report}>"#
       );
-      let (items, _) = self.xml("REPORT", "1", body)?.ok_or_else(|| anyhow!("addressbook-multiget failed"))?;
+      let (items, _) = self.xml("REPORT", "1", body)?.ok_or_else(|| anyhow!("{report} failed"))?;
       out.extend(items.into_iter().filter(|i| i.data.is_some()));
     }
     Ok(out)
@@ -361,20 +460,31 @@ impl Dav {
 
 // ---------------------------------------------------------------- pull
 
-/// `Jane-Doe.vcf`, or `Jane-Doe-<uid>.vcf` if another contact already owns that name.
-fn target_name(dir: &Path, card: &vcard::Card, uid: &str, current: Option<&str>) -> String {
-  let base = rules::sanitize_filename(&card.full_name().unwrap_or_default());
-  let base = if base.is_empty() { "unnamed".to_string() } else { base };
-  let plain = format!("{base}.vcf");
+/// `Jane-Doe.vcf`, or `Jane-Doe-<uid>.vcf` if another item already owns that name.
+fn target_name(dir: &Path, base: &str, kind: Kind, uid: &str, current: Option<&str>) -> String {
+  let plain = format!("{base}.{}", kind.ext());
   if current == Some(plain.as_str()) || !dir.join(&plain).exists() {
     return plain;
   }
   let short: String = uid.trim_start_matches("urn:uuid:").chars().filter(|c| c.is_alphanumeric()).take(8).collect();
-  format!("{base}-{short}.vcf")
+  format!("{base}-{short}.{}", kind.ext())
 }
 
-fn local_index(dir: &Path) -> anyhow::Result<HashMap<String, Entry>> {
-  let (entries, errors) = check::load(dir)?;
+/// Remove a file, then its directory if that is now empty (an event moved to another year).
+fn remove(dir: &Path, file: &str) -> std::io::Result<()> {
+  let path = dir.join(file);
+  std::fs::remove_file(&path)?;
+  if let Some(parent) = path.parent().filter(|p| *p != dir) {
+    let _ = std::fs::remove_dir(parent); // fails, as it should, when not empty
+  }
+  Ok(())
+}
+
+fn local_index(kind: Kind, dir: &Path) -> anyhow::Result<HashMap<String, Entry>> {
+  let (entries, errors) = match kind {
+    Kind::Contacts => check::load(dir)?,
+    Kind::Calendar => ical::load(dir)?,
+  };
   for (file, err) in errors {
     log::warn!("{file}: cannot parse, ignored: {err}");
   }
@@ -394,6 +504,7 @@ fn local_index(dir: &Path) -> anyhow::Result<HashMap<String, Entry>> {
 
 /// Apply server changes to `dir`. Returns the number of conflicts left unresolved.
 pub fn apply_pull(
+  kind: Kind,
   dir: &Path,
   status: &mut Status,
   fetched: Vec<DavItem>,
@@ -401,7 +512,7 @@ pub fn apply_pull(
   prefer: Option<Prefer>,
   region: country::Id,
 ) -> anyhow::Result<usize> {
-  let locals = local_index(dir)?;
+  let locals = local_index(kind, dir)?;
   let mut conflicts = 0;
   let edited = |uid: &str, item: Option<&Item>| match (locals.get(uid), item) {
     (Some(l), Some(i)) => sha(&l.original) != i.hash,
@@ -410,25 +521,15 @@ pub fn apply_pull(
   };
 
   for (n, remote) in fetched.into_iter().enumerate() {
-    let data = remote.data.unwrap_or_default();
-    let mut card = match vcard::parse(&data) {
-      Ok(c) => c,
+    let data = remote.data.unwrap_or_default().replace("\r\n", "\n");
+    let (uid, formatted, base, card) = match normalize(kind, &data, &remote.href, region) {
+      Ok(n) => n,
       Err(e) => {
-        log::error!("{}: cannot parse server card, skipped: {e}", remote.href);
+        log::error!("{}: cannot parse server item, skipped: {e}", remote.href);
         conflicts += 1;
         continue;
       }
     };
-    let uid = match card.uid() {
-      Some(u) => u.to_string(),
-      None => {
-        let base = remote.href.rsplit('/').next().unwrap_or(&remote.href).trim_end_matches(".vcf").to_string();
-        card.props.push(Prop::new("UID", &base));
-        base
-      }
-    };
-    rules::check_card(&mut card, rules::Rule::all(), true, region, &mut |_| false);
-    let formatted = vcard::format(&card);
     let local = locals.get(&uid);
     let item = status.items.get(&uid);
 
@@ -451,7 +552,7 @@ pub fn apply_pull(
       }
     }
 
-    let target = target_name(dir, &card, &uid, local.map(|l| l.filename.as_str()));
+    let target = target_name(dir, &base, kind, &uid, local.map(|l| l.filename.as_str()));
     match local {
       None => log::info!("added {target}"),
       Some(l) => {
@@ -468,12 +569,15 @@ pub fn apply_pull(
       }
     }
     if local.is_none_or(|l| l.original != formatted || l.filename != target) {
+      std::fs::create_dir_all(dir.join(&target).parent().unwrap())?;
       check::write_atomic(&dir.join(&target), &formatted)?;
     }
     if let Some(l) = local.filter(|l| l.filename != target) {
-      std::fs::remove_file(dir.join(&l.filename))?;
+      remove(dir, &l.filename)?;
     }
-    let dirty = formatted != data;
+    // Contacts get their fixes pushed back. Events are not re-uploaded just for formatting: a PUT can make the
+    // server mail every attendee.
+    let dirty = kind == Kind::Contacts && formatted != data;
     status.items.insert(uid, Item { href: remote.href, etag: remote.etag, hash: sha(&formatted), dirty });
     if n % 100 == 99 {
       status.save(dir)?;
@@ -504,7 +608,7 @@ pub fn apply_pull(
       }
     }
     if let Some(l) = local {
-      std::fs::remove_file(dir.join(&l.filename))?;
+      remove(dir, &l.filename)?;
       log::info!("deleted {}", l.filename);
     }
     status.items.remove(&uid);
@@ -513,6 +617,7 @@ pub fn apply_pull(
 }
 
 pub fn pull(
+  kind: Kind,
   dav: &Dav,
   dir: &Path,
   status: &mut Status,
@@ -532,8 +637,8 @@ pub fn pull(
     .map(|i| i.href.clone())
     .collect();
   log::info!("{} changed and {} deleted on the server", changed.len(), deleted.len());
-  let fetched = if changed.is_empty() { vec![] } else { dav.multiget(&changed)? };
-  let conflicts = apply_pull(dir, status, fetched, deleted, prefer, region)?;
+  let fetched = if changed.is_empty() { vec![] } else { dav.multiget(kind, &changed)? };
+  let conflicts = apply_pull(kind, dir, status, fetched, deleted, prefer, region)?;
   if conflicts == 0 {
     status.sync_token = token; // with skipped conflicts, keep the old token so they come up again
   }
@@ -549,9 +654,9 @@ pub enum Action {
   Delete { uid: String, href: String, etag: Option<String> },
 }
 
-/// Local changes to send: edited/dirty/new cards, and cards whose file was deleted.
-pub fn plan_push(dir: &Path, status: &Status, collection: &str) -> anyhow::Result<Vec<Action>> {
-  let locals = local_index(dir)?;
+/// Local changes to send: edited/dirty/new items, and items whose file was deleted.
+pub fn plan_push(kind: Kind, dir: &Path, status: &Status, collection: &str) -> anyhow::Result<Vec<Action>> {
+  let locals = local_index(kind, dir)?;
   let mut actions = vec![];
   let mut uids: Vec<&String> = locals.keys().collect();
   uids.sort();
@@ -561,7 +666,7 @@ pub fn plan_push(dir: &Path, status: &Status, collection: &str) -> anyhow::Resul
       None => {
         let safe = uid.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
         let name = if safe { uid.clone() } else { uuid::Uuid::new_v4().to_string() };
-        let href = format!("{collection}{name}.vcf");
+        let href = format!("{collection}{name}.{}", kind.ext());
         actions.push(Action::Put { uid: uid.clone(), file: l.filename.clone(), href, etag: None, new: true });
       }
       Some(i) if i.dirty || sha(&l.original) != i.hash => {
@@ -579,21 +684,21 @@ pub fn plan_push(dir: &Path, status: &Status, collection: &str) -> anyhow::Resul
   Ok(actions)
 }
 
-/// Returns the number of cards that could not be pushed.
-pub fn push(dav: &Dav, dir: &Path, status: &mut Status) -> anyhow::Result<usize> {
+/// Returns the number of items that could not be pushed.
+pub fn push(kind: Kind, dav: &Dav, dir: &Path, status: &mut Status) -> anyhow::Result<usize> {
   let mut failed = 0;
-  let actions = plan_push(dir, status, &dav.path)?;
+  let actions = plan_push(kind, dir, status, &dav.path)?;
   for (n, action) in actions.into_iter().enumerate() {
     match action {
       Action::Put { uid, file, href, etag, new } => {
         let content = std::fs::read_to_string(dir.join(&file))?;
-        let mut headers = vec![("Content-Type", "text/vcard; charset=utf-8")];
+        let mut headers = vec![("Content-Type", kind.content_type())];
         match &etag {
           _ if new => headers.push(("If-None-Match", "*")),
           Some(e) => headers.push(("If-Match", e.as_str())),
           None => {} // server gave no etag after our last upload
         }
-        // Files use LF; RFC 6350 requires CRLF on the wire.
+        // Files use LF; RFC 6350 and 5545 require CRLF on the wire.
         let wire = content.replace("\r\n", "\n").replace('\n', "\r\n");
         let (code, new_etag, body) = dav.request("PUT", &href, &headers, wire)?;
         match code {
@@ -681,7 +786,7 @@ END:VCARD</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:pr
     let dir = temp_dir("pull");
     let mut st = Status::default();
     let a = remote("/ab/1.vcf", "e1", "UID:1\nFN:Jane Doe\nTEL:+436641234567");
-    assert_eq!(apply_pull(&dir, &mut st, vec![a], vec![], None, AT).unwrap(), 0);
+    assert_eq!(apply_pull(Kind::Contacts, &dir, &mut st, vec![a], vec![], None, AT).unwrap(), 0);
     assert_eq!(files(&dir), ["Jane-Doe.vcf"]);
     let content = std::fs::read_to_string(dir.join("Jane-Doe.vcf")).unwrap();
     assert!(content.contains("TEL:+43 664 1234567\n") && !content.contains('\r'));
@@ -689,23 +794,93 @@ END:VCARD</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:pr
 
     // a server-side rename moves the file
     let b = remote("/ab/1.vcf", "e2", "UID:1\nFN:Jane Smith\nTEL:+436641234567");
-    apply_pull(&dir, &mut st, vec![b], vec![], None, AT).unwrap();
+    apply_pull(Kind::Contacts, &dir, &mut st, vec![b], vec![], None, AT).unwrap();
     assert_eq!(files(&dir), ["Jane-Smith.vcf"]);
 
     // local edit + server edit = conflict, left alone
     std::fs::write(dir.join("Jane-Smith.vcf"), content.replace("Jane Doe", "Jane Smith").replace("1234567", "7654321"))
       .unwrap();
     let c = remote("/ab/1.vcf", "e3", "UID:1\nFN:Jane Smith\nEMAIL:j@x.org");
-    assert_eq!(apply_pull(&dir, &mut st, vec![c], vec![], None, AT).unwrap(), 1);
+    assert_eq!(apply_pull(Kind::Contacts, &dir, &mut st, vec![c], vec![], None, AT).unwrap(), 1);
     assert!(std::fs::read_to_string(dir.join("Jane-Smith.vcf")).unwrap().contains("7654321"));
     let c = remote("/ab/1.vcf", "e3", "UID:1\nFN:Jane Smith\nEMAIL:j@x.org");
-    assert_eq!(apply_pull(&dir, &mut st, vec![c], vec![], Some(Prefer::Server), AT).unwrap(), 0);
+    assert_eq!(apply_pull(Kind::Contacts, &dir, &mut st, vec![c], vec![], Some(Prefer::Server), AT).unwrap(), 0);
     assert!(std::fs::read_to_string(dir.join("Jane-Smith.vcf")).unwrap().contains("j@x.org"));
 
     // server deletion removes an unedited file
-    apply_pull(&dir, &mut st, vec![], vec!["/ab/1.vcf".into()], None, AT).unwrap();
+    apply_pull(Kind::Contacts, &dir, &mut st, vec![], vec!["/ab/1.vcf".into()], None, AT).unwrap();
     assert!(files(&dir).is_empty() && st.items.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn canonical_server_card_is_not_dirty() {
+    let dir = temp_dir("canonical");
+    let mut st = Status::default();
+    let a = remote("/ab/1.vcf", "e1", "UID:1\r\nFN:Jane Doe");
+    apply_pull(Kind::Contacts, &dir, &mut st, vec![a], vec![], None, AT).unwrap();
+    assert!(!st.items["1"].dirty, "CRLF from the server is not a change");
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  fn event(href: &str, etag: &str, body: &str) -> DavItem {
+    let data = format!(
+      "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\n{body}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    DavItem { href: href.into(), etag: Some(etag.into()), data: Some(data.replace('\n', "\r\n")), ..Default::default() }
+  }
+
+  #[test]
+  fn calendar_pull_files_events_by_year_and_moves_them() {
+    let dir = temp_dir("calendar");
+    let mut st = Status::default();
+    let cal = Kind::Calendar;
+    let a = event("/cal/a.ics", "e1", "SUMMARY:Dinner\nUID:a\nDTSTART;VALUE=DATE:20261224");
+    let b = event("/cal/b.ics", "e1", "UID:b\nSUMMARY:Dinner\nDTSTART;VALUE=DATE:20261224");
+    assert_eq!(apply_pull(cal, &dir, &mut st, vec![a, b], vec![], None, AT).unwrap(), 0);
+    assert_eq!(files_ics(&dir), ["2026/2026-12-24-Dinner-b.ics", "2026/2026-12-24-Dinner.ics"]);
+    assert!(!st.items["a"].dirty, "events are not re-uploaded for formatting");
+
+    // rescheduled into another year: file moves, the empty year directory goes
+    let a = event("/cal/a.ics", "e2", "UID:a\nSUMMARY:Dinner\nDTSTART;VALUE=DATE:20270101");
+    apply_pull(cal, &dir, &mut st, vec![a], vec!["/cal/b.ics".into()], None, AT).unwrap();
+    assert_eq!(files_ics(&dir), ["2027/2027-01-01-Dinner.ics"]);
+    assert!(!dir.join("2026").exists());
+
+    // local edit and new local event are pushed as .ics
+    let path = dir.join("2027/2027-01-01-Dinner.ics");
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("Dinner", "Brunch")).unwrap();
+    std::fs::create_dir_all(dir.join("undated")).unwrap();
+    std::fs::write(
+      dir.join("undated/todo.ics"),
+      "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:x\nBEGIN:VTODO\nUID:t1\nSUMMARY:Todo\nEND:VTODO\nEND:VCALENDAR\n",
+    )
+    .unwrap();
+    let plan = plan_push(cal, &dir, &st, "/cal/").unwrap();
+    assert_eq!(
+      plan,
+      vec![
+        Action::Put {
+          uid: "a".into(),
+          file: "2027/2027-01-01-Dinner.ics".into(),
+          href: "/cal/a.ics".into(),
+          etag: Some("e2".into()),
+          new: false
+        },
+        Action::Put {
+          uid: "t1".into(),
+          file: "undated/todo.ics".into(),
+          href: "/cal/t1.ics".into(),
+          etag: None,
+          new: true
+        },
+      ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  fn files_ics(dir: &Path) -> Vec<String> {
+    ical::load(dir).unwrap().0.into_iter().map(|e| e.filename).collect()
   }
 
   #[test]
@@ -714,7 +889,7 @@ END:VCARD</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:pr
     let mut st = Status::default();
     let a = remote("/ab/1.vcf", "e", "UID:11111111aaaa\nFN:Anna Huber");
     let b = remote("/ab/2.vcf", "e", "UID:22222222bbbb\nFN:Anna Huber");
-    apply_pull(&dir, &mut st, vec![a, b], vec![], None, AT).unwrap();
+    apply_pull(Kind::Contacts, &dir, &mut st, vec![a, b], vec![], None, AT).unwrap();
     assert_eq!(files(&dir), ["Anna-Huber-22222222.vcf", "Anna-Huber.vcf"]);
     std::fs::remove_dir_all(dir).unwrap();
   }
@@ -725,17 +900,17 @@ END:VCARD</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:pr
     let mut st = Status::default();
     let a = remote("/ab/1.vcf", "e1", "UID:1\nFN:A");
     let b = remote("/ab/2.vcf", "e2", "UID:2\nFN:B");
-    apply_pull(&dir, &mut st, vec![a, b], vec![], None, AT).unwrap();
+    apply_pull(Kind::Contacts, &dir, &mut st, vec![a, b], vec![], None, AT).unwrap();
     for i in st.items.values_mut() {
       i.dirty = false; // pretend formatting was already pushed
     }
-    assert!(plan_push(&dir, &st, "/ab/").unwrap().is_empty());
+    assert!(plan_push(Kind::Contacts, &dir, &st, "/ab/").unwrap().is_empty());
 
     std::fs::remove_file(dir.join("A.vcf")).unwrap();
     std::fs::write(dir.join("B.vcf"), "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:2\r\nFN:B\r\nNOTE:x\r\nEND:VCARD\r\n")
       .unwrap();
     std::fs::write(dir.join("C.vcf"), "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:3\r\nFN:C\r\nEND:VCARD\r\n").unwrap();
-    let plan = plan_push(&dir, &st, "/ab/").unwrap();
+    let plan = plan_push(Kind::Contacts, &dir, &st, "/ab/").unwrap();
     assert_eq!(
       plan,
       vec![

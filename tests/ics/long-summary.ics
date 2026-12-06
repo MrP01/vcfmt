@@ -1,0 +1,10 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Thunderbird//EN
+BEGIN:VEVENT
+UID:q1@example.com
+DTSTART:20270301T080000Z
+DTEND:20270301T160000Z
+SUMMARY:Quarterly planning meeting with the whole team\, incl. budget review
+END:VEVENT
+END:VCALENDAR

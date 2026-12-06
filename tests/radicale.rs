@@ -55,13 +55,22 @@ fn start() -> Server {
 }
 
 fn http(s: &Server, method: &str, name: &str, body: &str) -> u16 {
+  http_at(&format!("{}{name}", s.url), method, body)
+}
+
+fn http_at(url: &str, method: &str, body: &str) -> u16 {
   let agent: ureq::Agent =
     ureq::Agent::config_builder().http_status_as_error(false).allow_non_standard_methods(true).build().into();
+  let content_type = match method {
+    "PUT" if url.ends_with(".ics") => "text/calendar",
+    "PUT" => "text/vcard",
+    _ => "application/xml",
+  };
   let req = ureq::http::Request::builder()
     .method(method)
-    .uri(format!("{}{name}", s.url))
+    .uri(url)
     .header("Authorization", "Basic dGVzdDpzZWNyZXQ=") // test:secret
-    .header("Content-Type", if method == "PUT" { "text/vcard" } else { "application/xml" })
+    .header("Content-Type", content_type)
     .body(body.to_string())
     .unwrap();
   agent.run(req).unwrap().status().as_u16()
@@ -73,10 +82,32 @@ fn put(s: &Server, name: &str, props: &str) {
 }
 
 fn server_get(s: &Server, name: &str) -> String {
+  get_at(&format!("{}{name}", s.url))
+}
+
+fn get_at(url: &str) -> String {
   let agent = ureq::agent();
-  let mut resp =
-    agent.get(format!("{}{name}", s.url)).header("Authorization", "Basic dGVzdDpzZWNyZXQ=").call().unwrap();
+  let mut resp = agent.get(url).header("Authorization", "Basic dGVzdDpzZWNyZXQ=").call().unwrap();
   resp.body_mut().read_to_string().unwrap()
+}
+
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+  for e in std::fs::read_dir(dir).unwrap() {
+    let e = e.unwrap();
+    let name = e.file_name().into_string().unwrap();
+    if e.file_type().unwrap().is_dir() && !name.starts_with('.') {
+      walk(&e.path(), &format!("{prefix}{name}/"), out);
+    } else if name.ends_with(".ics") {
+      out.push(format!("{prefix}{name}"));
+    }
+  }
+}
+
+fn ics_files(dir: &Path) -> Vec<String> {
+  let mut v = vec![];
+  walk(dir, "", &mut v);
+  v.sort();
+  v
 }
 
 /// Run vcfmt, return (exit code, stdout).
@@ -119,17 +150,25 @@ fn files(dir: &Path) -> Vec<String> {
 fn sync_against_radicale() {
   let s = start();
 
-  // login from the bare server URL: wrong password fails, discovery finds the address book
+  // a calendar next to the address book
   let root_url = s.url.trim_end_matches("test/contacts/").to_string();
+  let cal_url = format!("{root_url}test/personal/");
+  let mkcol = r#"<?xml version="1.0"?><mkcol xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><set><prop><resourcetype><collection/><C:calendar/></resourcetype><displayname>Personal</displayname></prop></set></mkcol>"#;
+  assert_eq!(http_at(&cal_url, "MKCOL", mkcol), 201);
+
+  // login from the bare server URL: wrong password fails, discovery finds the address book and the calendar
   let local_dir = local(&s).display().to_string();
+  let cal_parent = s.root.join("calendars");
   let (code, out) = vcfmt_with_input(&s, &["login"], &format!("{root_url}\ntest\nwrong\n"));
   assert_eq!(code, 2, "{out}");
-  let (code, out) = vcfmt_with_input(&s, &["login"], &format!("{root_url}\ntest\nsecret\n{local_dir}\n"));
+  let input = format!("{root_url}\ntest\nsecret\n{local_dir}\n\n{}\n", cal_parent.display());
+  let (code, out) = vcfmt_with_input(&s, &["login"], &input);
   assert_eq!(code, 0, "{out}");
-  assert!(out.contains("Found address book"), "{out}");
+  assert!(out.contains("Found address book") && out.contains("1) Personal (/test/personal/)"), "{out}");
   let config_path = s.root.join("cfg/vcfmt/config.toml");
   let config = std::fs::read_to_string(&config_path).unwrap();
   assert!(config.contains(&format!("url = \"{}\"", s.url)), "{config}");
+  assert!(config.contains(&format!("url = \"{cal_url}\"")), "{config}");
   use std::os::unix::fs::PermissionsExt;
   assert_eq!(std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777, 0o600);
 
@@ -185,4 +224,39 @@ fn sync_against_radicale() {
   let (_, out) = vcfmt(&s, &["pull"]);
   assert!(out.contains("deleted New-Person.vcf"), "{out}");
   assert_eq!(files(&local(&s)), ["Jane-Doe.vcf"]);
+
+  // calendars: events land in <year>/<date>-<summary>.ics, follow reschedules, and local edits go up
+  let cal_dir = cal_parent.join("Personal");
+  let event = |uid: &str, start: &str, summary: &str| {
+    format!(
+      "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261201T000000Z\r\nDTSTART;VALUE=DATE:{start}\r\nSUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+  };
+  assert!(http_at(&format!("{cal_url}x1.ics"), "PUT", &event("x1", "20261224", "Christmas Eve")) < 300);
+  let (code, out) = vcfmt(&s, &["pull"]);
+  assert_eq!(code, 0, "{out}");
+  assert_eq!(ics_files(&cal_dir), ["2026/2026-12-24-Christmas-Eve.ics"]);
+  let (_, out) = vcfmt(&s, &["push"]);
+  assert!(!out.contains("uploaded"), "formatting alone is not pushed: {out}");
+
+  assert!(http_at(&format!("{cal_url}x1.ics"), "PUT", &event("x1", "20270106", "Epiphany")) < 300);
+  let (_, out) = vcfmt(&s, &["pull"]);
+  assert!(out.contains("renamed 2026/2026-12-24-Christmas-Eve.ics -> 2027/2027-01-06-Epiphany.ics"), "{out}");
+  assert_eq!(ics_files(&cal_dir), ["2027/2027-01-06-Epiphany.ics"]);
+
+  let epiphany = cal_dir.join("2027/2027-01-06-Epiphany.ics");
+  std::fs::write(&epiphany, std::fs::read_to_string(&epiphany).unwrap().replace("Epiphany", "Three Kings")).unwrap();
+  std::fs::create_dir_all(cal_dir.join("undated")).unwrap();
+  std::fs::write(
+    cal_dir.join("undated/Taxes.ics"),
+    "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:test\nBEGIN:VTODO\nUID:t1\nDTSTAMP:20261201T000000Z\nSUMMARY:Taxes\nEND:VTODO\nEND:VCALENDAR\n",
+  )
+  .unwrap();
+  let (code, out) = vcfmt(&s, &["sync"]);
+  assert_eq!(code, 0, "{out}");
+  assert!(get_at(&format!("{cal_url}x1.ics")).contains("SUMMARY:Three Kings"));
+  assert!(get_at(&format!("{cal_url}t1.ics")).contains("SUMMARY:Taxes"));
+  // a local edit does not rename the file (as with contacts, that is left to `check --fix`)
+  let (_, out) = vcfmt(&s, &["pull"]);
+  assert_eq!(ics_files(&cal_dir), ["2027/2027-01-06-Epiphany.ics", "undated/Taxes.ics"], "{out}");
 }
